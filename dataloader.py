@@ -29,7 +29,7 @@ class Emilia(Dataset):
 
     def __getitem__(self, idx):
         mp3_path, json_path = self.files[idx]
-
+        # print(mp3_path)
         # 加载音频
         waveform, sr = torchaudio.load(mp3_path)
         # 重采样
