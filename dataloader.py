@@ -91,10 +91,9 @@ class DynamicBatchSampler(BatchSampler):
 if __name__ == "__main__":
     start = time.time()
     data_dir = Path("./data/Emilia-YODAS/ZH")
-    sample_rate = 16000
     patch_time = 64  # 一个patch多少秒
 
-    dataset = Emilia(data_dir=data_dir, sample_rate=sample_rate)
+    dataset = Emilia(data_dir=data_dir)
     end = time.time()
     print(f"duration:{end-start}")
     print(len(dataset.files))
