@@ -55,7 +55,7 @@ def text_process():
 
 
 if __name__ == "__main__":
-    # text_process()
+    text_process()
 
     model_name = "./tokenizer/chinese"
     model_type = "unigram"

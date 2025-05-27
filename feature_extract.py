@@ -2,7 +2,7 @@
 
 import torch
 import torch.nn as nn
-
+from tqdm import tqdm
 
 class ResidualBlock(nn.Module):
     """带通道扩展的残差块，保持时间维度"""
@@ -11,13 +11,11 @@ class ResidualBlock(nn.Module):
         super().__init__()
         mid_channels = in_channels * expansion
 
-        self.conv_layers = nn.Sequential(
-            nn.Conv1d(in_channels, mid_channels, kernel_size=3, padding=1, bias=False),
-            nn.LayerNorm(mid_channels),
-            nn.ReLU(),
-            nn.Conv1d(mid_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.LayerNorm(out_channels),
-        )
+        self.conv1=nn.Conv1d(in_channels, mid_channels, kernel_size=3, padding='same', bias=False)
+        self.ly1=nn.LayerNorm(mid_channels)
+        self.relu1=nn.ReLU()
+        self.conv2=nn.Conv1d(mid_channels, out_channels, kernel_size=3, padding='same', bias=False)
+        self.ln2=nn.LayerNorm(out_channels)
 
         # 通道调整模块
         self.shortcut = (
@@ -29,9 +27,21 @@ class ResidualBlock(nn.Module):
         self.final_activation = nn.ReLU()
 
     def forward(self, x):
-        residual = self.shortcut(x)
-        out = self.conv_layers(x)
-        return self.final_activation(out + residual)
+        residual = self.shortcut(x.permute(0,2,1))
+        out = x.permute(0,2,1) # (B, T, in_dim) -> (B, in_dim, T)
+        out = self.conv1(out)      # (B, in_dim, T) -> (B, mid_dim, T)
+        out = out.permute(0,2,1) # (B, mid_dim, T) -> (B, T, mid_dim)
+        out = self.ly1(out)
+        out = self.relu1(out)
+
+        out = out.permute(0,2,1) # (B, T, mid_dim) -> (B, mid_dim, T)
+        out = self.conv2(out)    # (B, mid_dim, T) -> (B, out_dim, T)
+        out = out.permute(0,2,1) # (B, out_dim, T) -> (B, T, out_dim)
+        out = self.ln2(out)
+        
+        out = out + residual.permute(0,2,1)
+
+        return self.final_activation(out)
 
 
 class ResNetFeatureExtractor(nn.Module):
@@ -40,13 +50,12 @@ class ResNetFeatureExtractor(nn.Module):
     def __init__(self, in_dim=80, out_dim=256):
         super().__init__()
 
-        # 初始通道扩展 (B, T, 80) -> (B, T, 128)
-        self.init_conv = nn.Sequential(
-            nn.Conv1d(in_dim, 128, kernel_size=5, padding=2),
-            nn.LayerNorm(128),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-        )
+        # 初始通道扩展 (T, 80) -> (T, 128)
+        dim_1=128 # 扩展的维度
+        self.conv1=nn.Conv1d(in_dim, dim_1, kernel_size=5, padding='same')
+        self.ln1=nn.LayerNorm(dim_1)
+        self.relu1=nn.ReLU()
+        self.drop1=nn.Dropout(0.1)
 
         # 残差块堆叠
         self.res_blocks = nn.Sequential(
@@ -57,21 +66,28 @@ class ResNetFeatureExtractor(nn.Module):
         self.final_proj = nn.Conv1d(256, out_dim, kernel_size=1)
 
     def forward(self, x):
-        # 输入形状: (B, T, 80)
-        x = x.transpose(1, 2)  # (B, 80, T)
-
-        x = self.init_conv(x)
-        x = self.res_blocks(x)
+        # 初始通道扩展 (B, T, 80) -> (B, T, dim_1)
+        x = x.permute(0,2,1) # (B, T, 80) -> (B, 80, T)
+        x = self.conv1(x)    # (B, 80, T) -> (B, 128, T)
+        x = x.permute(0,2,1) # (B, 128, T) -> (B, T, 128)
+        x = self.ln1(x)
+        x = self.relu1(x)
+        x = self.drop1(x)
+        
+        x = self.res_blocks(x) # (B, T, 128) -> (B, T, 256)
+        x = x.permute(0,2,1) # (B, T, 256) -> (B, 256, T)
         x = self.final_proj(x)
 
-        return x.transpose(1, 2)  # (B, T, 256)
+        return x.permute(0,2,1)  # (B, T, 256)
 
 
 # 测试用例
 if __name__ == "__main__":
     model = ResNetFeatureExtractor()
     dummy_input = torch.randn(32, 500, 80)  # (B, T, 80)
+
     output = model(dummy_input)
+
     print(
         f"输入形状: {dummy_input.shape} → 输出形状: {output.shape}"
     )  # 应输出 (32, 500, 256)
