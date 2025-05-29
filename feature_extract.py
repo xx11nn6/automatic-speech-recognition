@@ -66,7 +66,7 @@ class ResNetFeatureExtractor(nn.Module):
         # 输出投影
         self.final_proj = nn.Conv1d(256, out_dim, kernel_size=1)
 
-    def forward(self, x):
+    def forward(self, x, x_lens):
         # 初始通道扩展 (B, T, 80) -> (B, T, dim_1)
         x = x.permute(0, 2, 1)  # (B, T, 80) -> (B, 80, T)
         x = self.conv1(x)  # (B, 80, T) -> (B, 128, T)
@@ -78,7 +78,7 @@ class ResNetFeatureExtractor(nn.Module):
         x = self.res_blocks(x)  # (B, T, 128) -> (B, T, 256)
         x = x.permute(0, 2, 1)  # (B, T, 256) -> (B, 256, T)
         x = self.final_proj(x)
-        x_lens = x.shape[2]  # 序列长度
+        # x_lens: 批次最大序列长度，用于参数传递
         return x.permute(0, 2, 1), x_lens  # (B, T, 256)
 
 

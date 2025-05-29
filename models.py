@@ -65,7 +65,8 @@ class MultiHeadAttention(nn.Module):
         num_heads = self.num_heads
 
         # 按注意力头分割
-        Q = self.wq(Q).view(N, -1, num_heads, d_k).transpose(1, 2)
+        Q = self.wq(Q).view(N, -1, num_heads, d_k).transpose(1,
+                                                             2)  # (B, T, dim) -> (B, num_heads, T, d_k) //dim=d_k*num_heads
         K = self.wk(K).view(N, -1, num_heads, d_k).transpose(1, 2)
         V = self.wv(V).view(N, -1, num_heads, d_v).transpose(1, 2)
 
@@ -76,19 +77,20 @@ class MultiHeadAttention(nn.Module):
             attn_mask = attn_mask.bool()
 
         # 计算注意力矩阵(相关矩阵)
+        # (B, num_heads, T, d_k) -> (B, num_heads, T, T)
         scores = torch.matmul(Q, K.transpose(-1, -2)) / np.sqrt(d_k)
         if attn_mask is not None:
             # -1e4: for mixed precision training
             scores.masked_fill_(attn_mask, -1e4)
 
         attns = torch.softmax(scores, dim=-1)  # attention weights
-        attns = self.dropout(attns)
+        attns = self.dropout(attns)  # (B, num_heads, T, T)
 
         # calculate output
-        output = torch.matmul(attns, V)
+        output = torch.matmul(attns, V)  # (B, num_heads, T, d_k)
 
         # multi_head merge
-        output = output.transpose(1, 2).contiguous().reshape(N, -1, d_v * num_heads)
+        output = output.transpose(1, 2).contiguous().reshape(N, -1, d_v * num_heads)  # (B, T, dim)
         output = self.W_out(output)
 
         return output
@@ -150,7 +152,7 @@ class Encoder(nn.Module):
             enc_dim: 输入维度
             num_heads: 注意力头数
             dff: 前馈层维度
-            tgt_len: 序列最大长度
+            tgt_len: 输出序列最大长度
         """
         super(Encoder, self).__init__()
         self.tgt_len = tgt_len
@@ -235,7 +237,7 @@ class Decoder(nn.Module):
             dropout_posffn: 前馈层dropout
             dropout_attn: 注意力层dropout
             num_layers: 网络深度
-            dec_dim: 输入维度
+            dec_dim: embedding维度
             num_heads: 注意力头数
             dff: 前馈层维度
             tgt_len: 序列最大长度
@@ -259,12 +261,12 @@ class Decoder(nn.Module):
         )
 
     def forward(self, labels, enc_out, dec_mask, dec_enc_mask):
-        # output embedding and position embedding
-        tgt_emb = self.tgt_emb(labels)
-        pos_emb = self.pos_emb(torch.arange(labels.size(1), device=labels.device))
+        # embedding+位置编码
+        tgt_emb = self.tgt_emb(labels)  # (B, L) -> (B, L, dec_dim)
+        pos_emb = self.pos_emb(torch.arange(labels.size(1), device=labels.device))  # (B, L) -> (B, L, dec_dim)
         dec_out = self.dropout_emb(tgt_emb + pos_emb)
 
-        # decoder layers
+        # decoder层
         for layer in self.layers:
             dec_out = layer(dec_out, enc_out, dec_mask, dec_enc_mask)
 
@@ -317,9 +319,9 @@ class Transformer(nn.Module):
         return attn_mask.bool()
 
     # 输入->encoder输出
-    def get_encoder_output(self, X: torch.Tensor):
+    def get_encoder_output(self, X: torch.Tensor, X_lens: torch.Tensor):
         # 特征提取层
-        out, X_lens = self.frontend(X)
+        out, X_lens = self.frontend(X, X_lens)
         # encoder
         enc_mask = self.get_len_mask(X.size(0), out.size(1), X_lens, X.device)
         enc_out = self.encoder(out, enc_mask)
@@ -339,7 +341,7 @@ class Transformer(nn.Module):
         X_lens, labels = X_lens.long(), labels.long()
 
         # 特征提取 & encoder
-        enc_out, X_lens = self.get_encoder_output(X)
+        enc_out, X_lens = self.get_encoder_output(X, X_lens)
 
         # decoder
         max_label_len = labels.size(1)
@@ -350,4 +352,42 @@ class Transformer(nn.Module):
 
         return logits
 
-# TODO: 添加transformer测试部分，修改X_lens参数的传递
+
+if __name__ == '__main__':
+    from feature_extract import ResNetFeatureExtractor
+
+    # 生成测试数据
+    batch_size = 16  # batch size
+    max_feat_len = 500  # 输入序列最大长度
+    fbank_dim = 80  # 输入序列维度(原始音频经过fbank)
+    enc_dim = 512  # the dimension of hidden layer
+    vocab_size = 30  # 词库数量
+    max_lable_len = 100  # 输出序列最大长度
+
+    # dummy data
+    fbank_feature = torch.randn(batch_size, max_feat_len, fbank_dim)  # 输入序列(B, T, 80)
+    feat_lens = torch.randint(1, max_feat_len, (batch_size,))  # 随机化单个序列长度
+    labels = torch.randint(0, vocab_size, (batch_size, max_lable_len))  # 标签
+    label_lens = torch.randint(1, vocab_size, (batch_size,))  # 随机化标签长度
+
+    # model
+    feature_extractor = ResNetFeatureExtractor(in_dim=fbank_dim, out_dim=enc_dim)
+
+    with torch.no_grad():
+        output, feat_lens = feature_extractor(fbank_feature, feat_lens)
+    print(f"fbank_feature: {fbank_feature.shape} -> {output.shape}")
+
+    encoder = Encoder(
+        dropout_emb=0.1, dropout_posffn=0.1, dropout_attn=0.,
+        num_layers=6, enc_dim=enc_dim, num_heads=8, dff=2048, tgt_len=2048
+    )
+    decoder = Decoder(
+        dropout_emb=0.1, dropout_posffn=0.1, dropout_attn=0.,
+        num_layers=6, dec_dim=enc_dim, num_heads=8, dff=2048, tgt_len=2048, tgt_vocab_size=vocab_size
+    )
+    transformer = Transformer(feature_extractor, encoder, decoder, enc_dim, vocab_size)
+
+    # forward check
+    with torch.no_grad():
+        logits = transformer(fbank_feature, feat_lens, labels)
+    print(f"logits: {logits.shape}")  # (batch_size, max_label_len, vocab_size)
