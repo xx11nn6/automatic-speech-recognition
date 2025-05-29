@@ -116,16 +116,13 @@ class EncoderLayer(nn.Module):
         # 多头注意力层
         self.multi_head_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)
 
-        # Position-wise Feedforward Neural Network
+        # 前馈网络(全连接层)
         self.poswise_ffn = PoswiseFFN(dim, dff, p=dropout_posffn)
 
     def forward(self, enc_in, attn_mask):
-        # multi-head attention
-        x = self.norm1(enc_in)  # pre-norm
+        x = self.norm1(enc_in)  # 预归一化
         out = enc_in + self.multi_head_attn(x, x, x, attn_mask)
-
-        # position-wise feed-forward networks
-        x = self.norm2(out)  # pre-norm
+        x = self.norm2(out)
         out = out + self.poswise_ffn(x)
 
         return out
@@ -134,15 +131,15 @@ class EncoderLayer(nn.Module):
 # Encoder整体
 class Encoder(nn.Module):
     def __init__(
-        self,
-        dropout_emb,
-        dropout_posffn,
-        dropout_attn,
-        num_layers,
-        enc_dim,
-        num_heads,
-        dff,
-        tgt_len,
+            self,
+            dropout_emb,
+            dropout_posffn,
+            dropout_attn,
+            num_layers,
+            enc_dim,
+            num_heads,
+            dff,
+            tgt_len,
     ):
         """
         Args:
@@ -169,7 +166,7 @@ class Encoder(nn.Module):
             ]
         )
 
-    def forward(self, X, X_lens, mask=None):
+    def forward(self, X, mask=None):
         # add position embedding
         batch_size, seq_len, d_model = X.shape
         out = X + self.pos_emb(
@@ -182,3 +179,175 @@ class Encoder(nn.Module):
             out = layer(out, mask)
 
         return out
+
+
+# Decoder层
+class DecoderLayer(nn.Module):
+    def __init__(self, dim, n, dff, dropout_posffn, dropout_attn):
+        """
+        Args:
+            dim: 输入维度
+            n: 注意力头数
+            dff: 前馈层维度
+            dropout_posffn: 前馈层dropout
+            dropout_attn: 注意力层dropout
+        """
+        super(DecoderLayer, self).__init__()
+        assert dim % n == 0
+        hdim = dim // n
+
+        # LayerNorms
+        self.norm1 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.norm3 = nn.LayerNorm(dim)
+
+        # 前馈层
+        self.poswise_ffn = PoswiseFFN(dim, dff, p=dropout_posffn)
+
+        # 自注意力+交叉注意力
+        self.dec_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)
+        self.enc_dec_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)
+
+    def forward(self, dec_in, enc_out, dec_mask, dec_enc_mask):
+        x = self.norm1(dec_in)  # 预归一化
+        dec_out = dec_in + self.dec_attn(x, x, x, dec_mask)  # 自注意力
+
+        # 交叉注意力
+        x = self.norm2(dec_out)
+        dec_out = dec_out + self.enc_dec_attn(x, enc_out, enc_out, dec_enc_mask)
+
+        # 前馈层
+        x = self.norm3(dec_out)
+        dec_out = dec_out + self.poswise_ffn(x)
+
+        return dec_out
+
+
+# Decoder整体
+class Decoder(nn.Module):
+    def __init__(
+            self, dropout_emb, dropout_posffn, dropout_attn,
+            num_layers, dec_dim, num_heads, dff, tgt_len, tgt_vocab_size,
+    ):
+        """
+        Args:
+            dropout_emb: 位置编码dropout
+            dropout_posffn: 前馈层dropout
+            dropout_attn: 注意力层dropout
+            num_layers: 网络深度
+            dec_dim: 输入维度
+            num_heads: 注意力头数
+            dff: 前馈层维度
+            tgt_len: 序列最大长度
+            tgt_vocab_size: 词库总长度
+        """
+        super(Decoder, self).__init__()
+
+        # output embedding
+        self.tgt_emb = nn.Embedding(tgt_vocab_size, dec_dim)
+        self.dropout_emb = nn.Dropout(p=dropout_emb)  # embedding dropout
+
+        # 位置编码
+        self.pos_emb = nn.Embedding.from_pretrained(pos_sinusoid_embedding(tgt_len, dec_dim), freeze=True)
+
+        # decoder
+        self.layers = nn.ModuleList(
+            [
+                DecoderLayer(dec_dim, num_heads, dff, dropout_posffn, dropout_attn) for _ in
+                range(num_layers)
+            ]
+        )
+
+    def forward(self, labels, enc_out, dec_mask, dec_enc_mask):
+        # output embedding and position embedding
+        tgt_emb = self.tgt_emb(labels)
+        pos_emb = self.pos_emb(torch.arange(labels.size(1), device=labels.device))
+        dec_out = self.dropout_emb(tgt_emb + pos_emb)
+
+        # decoder layers
+        for layer in self.layers:
+            dec_out = layer(dec_out, enc_out, dec_mask, dec_enc_mask)
+
+        return dec_out
+
+
+# Transformer整体
+class Transformer(nn.Module):
+    def __init__(
+            self, frontend: nn.Module, encoder: nn.Module, decoder: nn.Module,
+            dec_out_dim: int, vocab: int,
+    ) -> None:
+        super().__init__()
+        self.frontend = frontend  # 特征提取
+        self.encoder = encoder
+        self.decoder = decoder
+        self.linear = nn.Linear(dec_out_dim, vocab)
+
+    @staticmethod
+    # Encoder掩码
+    def get_len_mask(
+            b: int, max_len: int, feat_lens: torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
+        """
+        Args:
+            b: batch-size.
+            max_len: 序列最大长度
+            feat_lens: 特征维度
+            device: cuda or cpu.
+        """
+        attn_mask = torch.ones((b, max_len, max_len), device=device)
+        for i in range(b):
+            attn_mask[i, :, :feat_lens[i]] = 0
+        return attn_mask.bool()
+
+    @staticmethod
+    # 自注意力掩码(因果掩码)
+    def get_subsequent_mask(b: int, max_len: int, device: torch.device) -> torch.Tensor:
+        mask = torch.triu(torch.ones((b, max_len, max_len), device=device), diagonal=1)
+        return mask.bool()
+
+    @staticmethod
+    # 交叉注意力填充掩码
+    def get_enc_dec_mask(
+            b: int, max_feat_len: int, feat_lens: torch.Tensor, max_label_len: int, device: torch.device
+    ) -> torch.Tensor:
+        attn_mask = torch.zeros((b, max_label_len, max_feat_len), device=device)  # (b, seq_q, seq_k)
+        for i in range(b):
+            attn_mask[i, :, feat_lens[i]:] = 1
+        return attn_mask.bool()
+
+    # 输入->encoder输出
+    def get_encoder_output(self, X: torch.Tensor):
+        # 特征提取层
+        out, X_lens = self.frontend(X)
+        # encoder
+        enc_mask = self.get_len_mask(X.size(0), out.size(1), X_lens, X.device)
+        enc_out = self.encoder(out, enc_mask)
+        return enc_out, X_lens
+
+    # decoder->全连接输出
+    def get_logits(self, enc_out, labels, dec_mask, dec_enc_mask):
+        # decoder
+        dec_out = self.decoder(labels, enc_out, dec_mask, dec_enc_mask)
+        # linear
+        logits = self.linear(dec_out)
+        return logits
+
+    def forward(self, X: torch.Tensor, X_lens: torch.Tensor, labels: torch.Tensor):
+        b = X.size(0)
+        device = X.device
+        X_lens, labels = X_lens.long(), labels.long()
+
+        # 特征提取 & encoder
+        enc_out, X_lens = self.get_encoder_output(X)
+
+        # decoder
+        max_label_len = labels.size(1)
+        max_feat_len = enc_out.size(1)
+        dec_mask = self.get_subsequent_mask(b, max_label_len, device)
+        dec_enc_mask = self.get_enc_dec_mask(b, max_feat_len, X_lens, max_label_len, device)
+        logits = self.get_logits(enc_out, labels, dec_mask, dec_enc_mask)
+
+        return logits
+
+# TODO: 添加transformer测试部分，修改X_lens参数的传递
