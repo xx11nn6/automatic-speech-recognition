@@ -8,21 +8,24 @@ from torch.nn.utils.rnn import pad_sequence
 from functools import lru_cache
 import json
 import torchaudio
+import random
 
 
 class Emilia(Dataset):
-    def __init__(self, data_dir, sample_rate=16000):
+    def __init__(self, data_dir, sample_rate=16000, files=None):
         self.data_dir = data_dir
         # self.tokenizer = tokenizer
         self.sample_rate = sample_rate
-
-        # 扫描子目录
-        self.files = []
-        for subdir in self.data_dir.glob("ZH-B*"):
-            for mp3_path in subdir.glob("*.mp3"):
-                json_path = mp3_path.with_suffix(".json")
-                if json_path.exists():
-                    self.files.append((mp3_path, json_path))
+        if files is not None:
+            self.files = files
+        else:
+            # 扫描子目录
+            self.files = []
+            for subdir in self.data_dir.glob("ZH-B*"):
+                for mp3_path in subdir.glob("*.mp3"):
+                    json_path = mp3_path.with_suffix(".json")
+                    if json_path.exists():
+                        self.files.append((mp3_path, json_path))
 
     def __len__(self):
         return len(self.files)
@@ -43,6 +46,29 @@ class Emilia(Dataset):
             duration = metadata["duration"]
 
         return {"audio": waveform, "text": text, "duration": duration}
+
+    @staticmethod
+    def split_dataset(data_dir, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, seed=42):
+        """
+        可重复性划分训练集、验证集和测试集
+        """
+        data_dir = Path(data_dir)
+        files = []
+        for subdir in data_dir.glob("ZH-B*"):
+            for mp3_path in subdir.glob("*.mp3"):
+                json_path = mp3_path.with_suffix(".json")
+                if json_path.exists():
+                    files.append((mp3_path, json_path))
+        random.seed(seed)
+        files = sorted(files)  # 保证顺序一致
+        random.shuffle(files)
+        n = len(files)
+        n_train = int(n * train_ratio)
+        n_val = int(n * val_ratio)
+        train_files = files[:n_train]
+        val_files = files[n_train:n_train+n_val]
+        test_files = files[n_train+n_val:]
+        return train_files, val_files, test_files
 
 
 def collate_fn(batch):
@@ -69,14 +95,19 @@ def collate_fn(batch):
 
 # 根据长度动态规划patch_size
 class DynamicBatchSampler(BatchSampler):
-    def __init__(self, dataset, max_frames=160000):
+    def __init__(self, dataset, max_frames=160000, shuffle=True):
         self.dataset = dataset
         self.max_frames = max_frames  # 最大总采样点数/批
+        self.shuffle = shuffle
 
     def __iter__(self):
         indices = []
         current_frames = 0
-        for idx in torch.randperm(len(self.dataset)):
+        if self.shuffle:
+            order = torch.randperm(len(self.dataset))
+        else:
+            order = torch.arange(len(self.dataset))
+        for idx in order:
             audio_length = self.dataset[idx]["audio"].size(1)
             if current_frames + audio_length > self.max_frames:
                 yield indices
@@ -91,9 +122,9 @@ class DynamicBatchSampler(BatchSampler):
 if __name__ == "__main__":
     start = time.time()
     data_dir = Path("./data/Emilia-YODAS/ZH")
-    patch_time = 64  # 一个patch多少秒
-
-    dataset = Emilia(data_dir=data_dir)
+    batch_time = 64  # 一个batch多少秒
+    sample_rate = 16000
+    dataset = Emilia(data_dir=data_dir, sample_rate=sample_rate)
     end = time.time()
     print(f"duration:{end-start}")
     print(len(dataset.files))
@@ -102,17 +133,43 @@ if __name__ == "__main__":
     print(sample["duration"])
     print(sample["audio"].shape)
 
-    # 创建DataLoader示例
-    dataloader = DataLoader(
-        dataset,
-        batch_sampler=DynamicBatchSampler(dataset, max_frames=patch_time * sample_rate),
+# 划分数据集
+    train_files, val_files, test_files = Emilia.split_dataset(data_dir, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, seed=42)
+    train_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=train_files)
+    val_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=val_files)
+    test_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=test_files)
+    train_loader = DataLoader(
+        train_set,
+        batch_sampler=DynamicBatchSampler(train_set, max_frames=batch_time * sample_rate, shuffle=True),
         num_workers=4,
         collate_fn=collate_fn,
     )
+    val_loader = DataLoader(
+        val_set,
+        batch_sampler=DynamicBatchSampler(val_set, max_frames=batch_time * sample_rate, shuffle=False),
+        num_workers=2,
+        collate_fn=collate_fn,
+    )
+    test_loader = DataLoader(
+        test_set,
+        batch_sampler=DynamicBatchSampler(test_set, max_frames=batch_time * sample_rate, shuffle=False),
+        num_workers=2,
+        collate_fn=collate_fn,
+    )
 
-    # 测试批次加载
-    for batch in dataloader:
-        print("批次音频形状:", batch["audio"].shape)  # 应为 [32, 1, max_length]
+    # 检查数据加载
+    for batch in train_loader:
+        print("[Train] 批次音频形状:", batch["audio"].shape)
+        print("音频实际长度:", batch["lengths"][:5])
+        print("前5个文本:", batch["text"][:5])
+        break
+    for batch in val_loader:
+        print("[Val] 批次音频形状:", batch["audio"].shape)
+        print("音频实际长度:", batch["lengths"][:5])
+        print("前5个文本:", batch["text"][:5])
+        break
+    for batch in test_loader:
+        print("[Test] 批次音频形状:", batch["audio"].shape)
         print("音频实际长度:", batch["lengths"][:5])
         print("前5个文本:", batch["text"][:5])
         break
