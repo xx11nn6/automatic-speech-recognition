@@ -13,6 +13,7 @@ from pathlib import Path
 import os
 from torch.optim.adamw import AdamW
 import torchaudio
+import torch.nn.functional as F
 
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 
@@ -29,7 +30,8 @@ def init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout):
     """
     fbank_dim = 80  # 梅尔频谱维度
     num_heads = enc_dim // 64  # 多头注意力头数计算（每64维分配一个头）
-    max_seq_len = 2048  # 最大序列长度（用于位置编码）
+    max_seq_len = 30  # 最大输入长度（秒）
+    max_seq_len=max_seq_len*100 # 转换为fbank特征后长度
 
     # 特征提取
     feature_extractor = ResNetFeatureExtractor(in_dim=fbank_dim, out_dim=enc_dim)
@@ -69,6 +71,14 @@ def init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout):
     )
     return model
 
+def save_checkpoint(model, optimizer, epoch, loss, path):
+    torch.save({
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'loss': loss,
+    }, path)
+
 if __name__ == '__main__':
     # 加载分词器
     model_file = "./tokenizer/chinese.model"
@@ -77,8 +87,8 @@ if __name__ == '__main__':
     # 初始化模型
     vocab_size = chinese_sp.vocab_size()
     print("vocab_size from tokenizer:", chinese_sp.vocab_size())
-    enc_dim = 256  # 输入encoder维度(特征提取变换维度)
-    num_enc_layers = 12 # encoder深度
+    enc_dim = 128  # 输入encoder维度(特征提取变换维度)
+    num_enc_layers = 6 # encoder深度
     num_dec_layers = 6 # decoder深度
     dropout = 0.1
     model = init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout)
@@ -86,7 +96,7 @@ if __name__ == '__main__':
     # 数据加载
     data_dir = Path("./data/Emilia-YODAS/ZH")
     sample_rate = 16000
-    batch_time = 64  # 一个batch多少秒
+    batch_time = 32  # 一个batch多少秒
     # 划分数据集
     train_ratio=0.8 # 训练集比例
     val_ratio=0.1 # 验证集比例
@@ -116,21 +126,88 @@ if __name__ == '__main__':
         collate_fn=collate_fn,
     )
 
-    # 检查数据加载
-    for batch in train_loader:
-        print("[Train] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
-    for batch in val_loader:
-        print("[Val] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
-    for batch in test_loader:
-        print("[Test] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
     
     # TODO: 优化器、保存模型、训练
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = model.to(device)
+
+    criterion = nn.CrossEntropyLoss(ignore_index=0)  # pad_id=0
+
+    num_epochs = 20
+    best_val_loss = float('inf')
+    save_dir = "./ckpts"
+    os.makedirs(save_dir, exist_ok=True)
+
+    # 优化器
+    optimizer = AdamW(model.parameters(), lr=1e-4, weight_decay=1e-2)
+
+    for epoch in range(1, num_epochs + 1):
+        model.train()
+        train_loss = 0
+        # 为每个epoch创建单独的进度条
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch} [Train]", unit="batch", bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]")
+        for i, batch in enumerate(pbar, start=1):
+            audio = batch["audio"].to(device)
+            lengths = batch["lengths"].to(device)
+            pad_id = 0  # pad id固定为0
+            unk_id = 1  # unk id固定为1
+            text = [
+                [t if t >= 0 else unk_id for t in chinese_sp.encode_as_ids(s)]
+                for s in batch["text"]
+            ]
+            max_len = max(len(t) for t in text)
+            text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
+            for j, t in enumerate(text):
+                text_tensor[j, :len(t)] = torch.tensor(t)
+            text_tensor = text_tensor.to(device)
+
+            optimizer.zero_grad()
+            logits = model(audio, lengths, text_tensor[:, :-1])
+            loss = criterion(logits.reshape(-1, logits.size(-1)), text_tensor[:, 1:].reshape(-1))
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            train_loss += loss.item()
+            pbar.set_postfix({
+                "loss": f"{train_loss / i:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.6f}"
+            })
+        train_loss /= len(train_loader)
+
+        # 验证
+        model.eval()
+        val_loss = 0
+        pbar_val = tqdm(val_loader, desc=f"Epoch {epoch} [Val]", unit="batch", bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]")
+        with torch.no_grad():
+            for i, batch in enumerate(pbar_val, start=1):
+                audio = batch["audio"].to(device)
+                lengths = batch["lengths"].to(device)
+                text = [
+                    [t if t >= 0 else unk_id for t in chinese_sp.encode_as_ids(s)]
+                    for s in batch["text"]
+                ]
+                max_len = max(len(t) for t in text)
+                text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
+                for j, t in enumerate(text):
+                    text_tensor[j, :len(t)] = torch.tensor(t)
+                text_tensor = text_tensor.to(device)
+
+                logits = model(audio, lengths, text_tensor[:, :-1])
+                loss = criterion(logits.reshape(-1, logits.size(-1)), text_tensor[:, 1:].reshape(-1))
+                val_loss += loss.item()
+                pbar_val.set_postfix({
+                    "loss": f"{val_loss / i:.4f}"
+                })
+            val_loss /= len(val_loader)
+
+        print(f"Epoch {epoch}: train_loss={train_loss:.4f}, val_loss={val_loss:.4f}")
+
+        # 保存最优模型
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            save_checkpoint(model, optimizer, epoch, val_loss, os.path.join(save_dir, "best_model.pt"))
+            print("Best model saved.")
+
+        # 定期保存
+        if epoch % 1 == 0:
+            save_checkpoint(model, optimizer, epoch, val_loss, os.path.join(save_dir, f"checkpoint_epoch{epoch}.pt"))

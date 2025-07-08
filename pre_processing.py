@@ -67,4 +67,17 @@ if __name__ == "__main__":
         model_type=model_type,
         model_prefix=model_name,
         character_coverage=0.9995,
+        pad_id=0,
+        unk_id=1,
+        bos_id=2,
+        eos_id=3,
     )
+
+    # 加载分词器
+    model_file = "./tokenizer/chinese.model"
+    chinese_sp = spm.SentencePieceProcessor(model_file=model_file)
+    print("vocab_size from tokenizer:", chinese_sp.vocab_size())
+    print(chinese_sp.encode_as_ids('这是一句测试语句'))
+    print(chinese_sp.pad_id())
+
+

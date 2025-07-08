@@ -118,6 +118,12 @@ class DynamicBatchSampler(BatchSampler):
         if len(indices) > 0:
             yield indices
 
+    def __len__(self):
+        # 用样本数和平均长度估算batch数
+        avg_len = 10 * self.dataset.sample_rate  # 假设平均10秒
+        total_frames = len(self.dataset) * avg_len
+        return max(1, int(total_frames // self.max_frames))
+
 
 if __name__ == "__main__":
     start = time.time()
