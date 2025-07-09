@@ -14,6 +14,7 @@ import os
 from torch.optim.adamw import AdamW
 import torchaudio
 import torch.nn.functional as F
+import argparse
 
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 
@@ -79,7 +80,30 @@ def save_checkpoint(model, optimizer, epoch, loss, path):
         'loss': loss,
     }, path)
 
+def load_checkpoint(model, optimizer, checkpoint_path):
+    """
+    从检查点恢复训练状态
+    """
+    if not os.path.exists(checkpoint_path):
+        print(f"检查点文件不存在: {checkpoint_path}")
+        return 0, float('inf')
+    
+    print(f"从检查点恢复训练: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+    
+    model.load_state_dict(checkpoint['model_state_dict'])
+    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    start_epoch = checkpoint['epoch'] + 1
+    best_val_loss = checkpoint.get('loss', float('inf'))
+    
+    print(f"恢复训练状态: epoch={checkpoint['epoch']}, loss={checkpoint['loss']:.4f}")
+    return start_epoch, best_val_loss
+
 if __name__ == '__main__':
+    # 解析命令行参数
+    parser = argparse.ArgumentParser(description='语音识别模型训练')
+    parser.add_argument('--resume', type=str, default='', help='检查点路径，用于恢复训练')
+    args = parser.parse_args()
     # 加载分词器
     model_file = "./tokenizer/chinese.model"
     chinese_sp = spm.SentencePieceProcessor(model_file=model_file)
@@ -140,8 +164,14 @@ if __name__ == '__main__':
 
     # 优化器
     optimizer = AdamW(model.parameters(), lr=1e-4, weight_decay=1e-2)
+    
+    # 检查是否需要从检查点恢复训练
+    start_epoch = 1
+    if args.resume:
+        start_epoch, best_val_loss = load_checkpoint(model, optimizer, args.resume)
+        print(f"从epoch {start_epoch}开始恢复训练")
 
-    for epoch in range(1, num_epochs + 1):
+    for epoch in range(start_epoch, num_epochs + 1):
         model.train()
         train_loss = 0
         # 为每个epoch创建单独的进度条
@@ -211,3 +241,7 @@ if __name__ == '__main__':
         # 定期保存
         if epoch % 1 == 0:
             save_checkpoint(model, optimizer, epoch, val_loss, os.path.join(save_dir, f"checkpoint_epoch{epoch}.pt"))
+
+        # 从检查点恢复训练
+        # python train.py --resume ./ckpts/checkpoint_epoch12.pt
+        # python train.py --resume ./ckpts/best_model.pt

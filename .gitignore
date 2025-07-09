@@ -1,5 +1,6 @@
 .idea
 data/Emilia-YODAS/ZH
+*.pt
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
