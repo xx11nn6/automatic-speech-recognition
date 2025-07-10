@@ -113,8 +113,8 @@ if __name__ == '__main__':
     # 初始化模型
     vocab_size = chinese_sp.vocab_size()
     print("vocab_size from tokenizer:", chinese_sp.vocab_size())
-    enc_dim = 128  # 输入encoder维度(特征提取变换维度)
-    num_enc_layers = 6 # encoder深度
+    enc_dim = 256  # 输入encoder维度(特征提取变换维度)
+    num_enc_layers = 12 # encoder深度
     num_dec_layers = 6 # decoder深度
     dropout = 0.1
     model = init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout)
@@ -122,7 +122,7 @@ if __name__ == '__main__':
     # 数据加载
     data_dir = Path("./data/Emilia-YODAS/ZH")
     sample_rate = 16000
-    batch_time = 32  # 一个batch多少秒
+    batch_time = 24  # 一个batch多少秒
     # 划分数据集
     train_ratio=0.8 # 训练集比例
     val_ratio=0.1 # 验证集比例
@@ -163,8 +163,8 @@ if __name__ == '__main__':
     )
 
     # 优化器配置
-    max_lr = 5e-2
-    num_epochs = 20
+    max_lr = 5e-2  # 降低学习率
+    num_epochs = 50  # 增加训练轮数
     num_warmup = 10000
     steps_per_epoch = len(train_loader)
     pcb = num_warmup / (steps_per_epoch * num_epochs)
@@ -189,9 +189,14 @@ if __name__ == '__main__':
 
     # 检查是否需要从检查点恢复训练
     start_epoch = 1
+    best_val_loss = float('inf')  # 初始化best_val_loss
     if args.resume:
         start_epoch, best_val_loss = load_checkpoint(model, optimizer, args.resume)
         print(f"从epoch {start_epoch}开始恢复训练")
+
+    # 创建保存目录
+    save_dir = "./ckpts"
+    os.makedirs(save_dir, exist_ok=True)
 
     for epoch in range(start_epoch, num_epochs + 1):
         model.train()
@@ -203,10 +208,18 @@ if __name__ == '__main__':
             lengths = batch["lengths"].to(device)
             pad_id = 0  # pad id固定为0
             unk_id = 1  # unk id固定为1
-            text = [
-                [t if t >= 0 else unk_id for t in chinese_sp.encode_as_ids(s)]
-                for s in batch["text"]
-            ]
+            bos_id = 2  # bos id固定为2
+            eos_id = 3  # eos id固定为3
+            
+            # 正确处理文本编码，添加BOS和EOS token
+            text = []
+            for s in batch["text"]:
+                tokens = chinese_sp.encode_as_ids(s)
+                tokens = [t if t >= 0 else unk_id for t in tokens]
+                # 添加BOS和EOS token
+                tokens = [bos_id] + tokens + [eos_id]
+                text.append(tokens)
+            
             max_len = max(len(t) for t in text)
             text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
             for j, t in enumerate(text):
@@ -235,10 +248,15 @@ if __name__ == '__main__':
             for i, batch in enumerate(pbar_val, start=1):
                 audio = batch["audio"].to(device)
                 lengths = batch["lengths"].to(device)
-                text = [
-                    [t if t >= 0 else unk_id for t in chinese_sp.encode_as_ids(s)]
-                    for s in batch["text"]
-                ]
+                # 正确处理文本编码，添加BOS和EOS token
+                text = []
+                for s in batch["text"]:
+                    tokens = chinese_sp.encode_as_ids(s)
+                    tokens = [t if t >= 0 else unk_id for t in tokens]
+                    # 添加BOS和EOS token
+                    tokens = [bos_id] + tokens + [eos_id]
+                    text.append(tokens)
+                
                 max_len = max(len(t) for t in text)
                 text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
                 for j, t in enumerate(text):

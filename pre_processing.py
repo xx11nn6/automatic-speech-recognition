@@ -55,23 +55,23 @@ def text_process():
 
 
 if __name__ == "__main__":
-    text_process()
+    # text_process()
 
     model_name = "./tokenizer/chinese"
     model_type = "unigram"
     vocab_size = 5000
 
-    spm.SentencePieceTrainer.Train(
-        input="text.txt",
-        vocab_size=vocab_size,
-        model_type=model_type,
-        model_prefix=model_name,
-        character_coverage=0.9995,
-        pad_id=0,
-        unk_id=1,
-        bos_id=2,
-        eos_id=3,
-    )
+    # spm.SentencePieceTrainer.Train(
+    #     input="text.txt",
+    #     vocab_size=vocab_size,
+    #     model_type=model_type,
+    #     model_prefix=model_name,
+    #     character_coverage=0.9995,
+    #     pad_id=0,
+    #     unk_id=1,
+    #     bos_id=2,
+    #     eos_id=3,
+    # )
 
     # 加载分词器
     model_file = "./tokenizer/chinese.model"
