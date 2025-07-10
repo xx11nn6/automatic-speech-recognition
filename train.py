@@ -9,6 +9,7 @@ from feature_extract import ResNetFeatureExtractor
 from models import Encoder, Decoder, Transformer
 from dataloader import Emilia, DynamicBatchSampler, collate_fn
 from torch.utils.data import DataLoader
+from torch_optimizer import Lamb
 from pathlib import Path
 import os
 from torch.optim.adamw import AdamW
@@ -99,6 +100,7 @@ def load_checkpoint(model, optimizer, checkpoint_path):
     print(f"恢复训练状态: epoch={checkpoint['epoch']}, loss={checkpoint['loss']:.4f}")
     return start_epoch, best_val_loss
 
+
 if __name__ == '__main__':
     # 解析命令行参数
     parser = argparse.ArgumentParser(description='语音识别模型训练')
@@ -151,20 +153,40 @@ if __name__ == '__main__':
     )
 
     
-    # TODO: 优化器、保存模型、训练
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
 
-    criterion = nn.CrossEntropyLoss(ignore_index=0)  # pad_id=0
+    # 损失函数配置
+    criterion = nn.CrossEntropyLoss(
+        ignore_index=0,  # pad_id=0
+        label_smoothing=0.1  # 标签平滑
+    )
 
+    # 优化器配置
+    max_lr = 5e-2
     num_epochs = 20
-    best_val_loss = float('inf')
-    save_dir = "./ckpts"
-    os.makedirs(save_dir, exist_ok=True)
+    num_warmup = 10000
+    steps_per_epoch = len(train_loader)
+    pcb = num_warmup / (steps_per_epoch * num_epochs)
+    div_factor = 25
+    optimizer = Lamb(
+        model.parameters(),
+        lr=max_lr / div_factor,
+        betas=(0.9, 0.98),
+        weight_decay=0.03,
+        eps=1e-5
+    )
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=max_lr,
+        steps_per_epoch=steps_per_epoch,
+        epochs=num_epochs,
+        pct_start=pcb,
+        div_factor=div_factor,
+        final_div_factor=1e4,
+        anneal_strategy='linear'
+    )
 
-    # 优化器
-    optimizer = AdamW(model.parameters(), lr=1e-4, weight_decay=1e-2)
-    
     # 检查是否需要从检查点恢复训练
     start_epoch = 1
     if args.resume:
@@ -197,6 +219,7 @@ if __name__ == '__main__':
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
+            scheduler.step()
             train_loss += loss.item()
             pbar.set_postfix({
                 "loss": f"{train_loss / i:.4f}",
