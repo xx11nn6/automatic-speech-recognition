@@ -9,7 +9,34 @@ from functools import lru_cache
 import json
 import torchaudio
 import random
+from concurrent.futures import ThreadPoolExecutor
 
+class AishellDataset(Dataset):
+    def __init__(self, json_file, sample_rate=16000):
+        self.sample_rate = sample_rate
+        self.data = []
+        with open(json_file, "r", encoding="utf-8") as f:
+            self.data = json.load(f)
+        print(f"Loaded {len(self.data)} samples from {json_file}")
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        audio_path = item["audio_filepath"]
+        text = item["text"]
+        
+        # Load audio
+        waveform, sr = torchaudio.load(audio_path)
+        if sr != self.sample_rate:
+            waveform = torchaudio.functional.resample(waveform, sr, self.sample_rate)
+            
+        return {"audio": waveform, "text": text, "duration": item["duration"]}
+
+    def get_length(self, idx):
+        # Convert seconds to frames
+        return int(self.data[idx]["duration"] * self.sample_rate)
 
 class Emilia(Dataset):
     def __init__(self, data_dir, sample_rate=16000, files=None):
@@ -26,6 +53,29 @@ class Emilia(Dataset):
                     json_path = mp3_path.with_suffix(".json")
                     if json_path.exists():
                         self.files.append((mp3_path, json_path))
+        
+        # 预先缓存所有长度
+        print(f"正在预读取 {len(self.files)} 个文件的长度信息...")
+        self.lengths = [0] * len(self.files)
+        
+        # 定义辅助函数
+        def _read_len(idx_file):
+            idx, (_, json_path) = idx_file
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                    # 估算帧数
+                    return idx, int(meta["duration"] * self.sample_rate)
+            except:
+                return idx, 0
+
+        # 多线程并行读取
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            # 提交所有任务
+            results = executor.map(_read_len, enumerate(self.files))
+            for idx, length in results:
+                self.lengths[idx] = length
+        print("长度信息预读取完成！")
 
     def __len__(self):
         return len(self.files)
@@ -46,6 +96,12 @@ class Emilia(Dataset):
             duration = metadata["duration"]
 
         return {"audio": waveform, "text": text, "duration": duration}
+
+    def get_length(self, idx):
+        """
+        从缓存中获取音频长度
+        """
+        return self.lengths[idx]
 
     @staticmethod
     def split_dataset(data_dir, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, seed=42):
@@ -108,7 +164,10 @@ class DynamicBatchSampler(BatchSampler):
         else:
             order = torch.arange(len(self.dataset))
         for idx in order:
-            audio_length = self.dataset[idx]["audio"].size(1)
+            # 优化：直接读取元数据获取长度，避免加载音频
+            # audio_length = self.dataset[idx]["audio"].size(1) 
+            audio_length = self.dataset.get_length(idx)
+            
             if current_frames + audio_length > self.max_frames:
                 yield indices
                 indices = []

@@ -24,12 +24,12 @@ class PoswiseFFN(nn.Module):
         self.d_ff = d_ff
         self.lin1 = nn.Linear(d_model, d_ff)
         self.lin2 = nn.Linear(d_ff, d_model)
-        self.relu = nn.ReLU(inplace=True)
+        self.act = nn.SiLU() # Swish activation
         self.dropout = nn.Dropout(p=p)
 
     def forward(self, X):
         out = self.lin1(X)
-        out = self.relu(out)
+        out = self.act(out)
         out = self.lin2(out)
         out = self.dropout(out)
         return out
@@ -96,9 +96,65 @@ class MultiHeadAttention(nn.Module):
         return output
 
 
-# 单层Encoder
+# 激活函数
+class Swish(nn.Module):
+    def forward(self, x):
+        return x * torch.sigmoid(x)
+
+
+# 卷积模块 (Conformer Convolution Module)
+class ConvolutionModule(nn.Module):
+    def __init__(self, channels, kernel_size, dropout=0.1):
+        super().__init__()
+        # pointwise conv (1x1) -> gated linear unit (GLU)
+        self.pointwise_conv1 = nn.Conv1d(
+            channels, 2 * channels, kernel_size=1, stride=1, padding=0, bias=True
+        )
+        self.glu = nn.GLU(dim=1)
+        
+        # depthwise conv
+        # padding calculation: (kernel_size - 1) // 2 for 'same' padding with odd kernel
+        padding = (kernel_size - 1) // 2
+        self.depthwise_conv = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=kernel_size,
+            stride=1,
+            padding=padding,
+            groups=channels, # depthwise
+            bias=True,
+        )
+        
+        self.batch_norm = nn.BatchNorm1d(channels)
+        self.activation = Swish()
+        
+        # pointwise conv (1x1)
+        self.pointwise_conv2 = nn.Conv1d(
+            channels, channels, kernel_size=1, stride=1, padding=0, bias=True
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x: (B, T, C)
+        x = x.transpose(1, 2)  # (B, C, T)
+        
+        x = self.pointwise_conv1(x)
+        x = self.glu(x)
+        
+        x = self.depthwise_conv(x)
+        x = self.batch_norm(x)
+        x = self.activation(x)
+        
+        x = self.pointwise_conv2(x)
+        x = self.dropout(x)
+        
+        x = x.transpose(1, 2)  # (B, T, C)
+        return x
+
+
+# 单层Encoder (Conformer Block)
 class EncoderLayer(nn.Module):
-    def __init__(self, dim, n, dff, dropout_posffn, dropout_attn):
+    def __init__(self, dim, n, dff, dropout_posffn, dropout_attn, cnn_module_kernel=31):
         """
         Args:
             dim: 输入维度
@@ -106,28 +162,52 @@ class EncoderLayer(nn.Module):
             dff: 前馈层维度
             dropout_posffn: 前馈层dropout
             dropout_attn: 注意力层dropout
+            cnn_module_kernel: 卷积模块的卷积核大小
         """
         assert dim % n == 0
         hdim = dim // n  # 每个注意力头的维度
         super(EncoderLayer, self).__init__()
 
-        # LayerNorm
-        self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
+        # Feed Forward 1 (Macaron style: 1/2 step)
+        self.ffn1_norm = nn.LayerNorm(dim)
+        self.ffn1 = PoswiseFFN(dim, dff, p=dropout_posffn)
+        self.ffn1_scale = 0.5
 
-        # 多头注意力层
+        # Multi-Head Self Attention
+        self.self_attn_norm = nn.LayerNorm(dim)
         self.multi_head_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)
 
-        # 前馈网络(全连接层)
-        self.poswise_ffn = PoswiseFFN(dim, dff, p=dropout_posffn)
+        # Convolution Module
+        self.conv_norm = nn.LayerNorm(dim)
+        self.conv_module = ConvolutionModule(dim, cnn_module_kernel, dropout=dropout_posffn)
 
-    def forward(self, enc_in, attn_mask):
-        x = self.norm1(enc_in)  # 预归一化
-        out = enc_in + self.multi_head_attn(x, x, x, attn_mask)
-        x = self.norm2(out)
-        out = out + self.poswise_ffn(x)
+        # Feed Forward 2 (Macaron style: 1/2 step)
+        self.ffn2_norm = nn.LayerNorm(dim)
+        self.ffn2 = PoswiseFFN(dim, dff, p=dropout_posffn)
+        self.ffn2_scale = 0.5
 
-        return out
+    def forward(self, x, attn_mask):
+        # FFN 1
+        residual = x
+        x = self.ffn1_norm(x)
+        x = residual + self.ffn1_scale * self.ffn1(x)
+
+        # MHSA
+        residual = x
+        x = self.self_attn_norm(x)
+        x = residual + self.multi_head_attn(x, x, x, attn_mask)
+
+        # Conv
+        residual = x
+        x = self.conv_norm(x)
+        x = residual + self.conv_module(x)
+
+        # FFN 2
+        residual = x
+        x = self.ffn2_norm(x)
+        x = residual + self.ffn2_scale * self.ffn2(x)
+
+        return x
 
 
 # Encoder整体
@@ -142,6 +222,7 @@ class Encoder(nn.Module):
             num_heads,
             dff,
             tgt_len,
+            cnn_module_kernel=15 # Default conformer kernel
     ):
         """
         Args:
@@ -153,6 +234,7 @@ class Encoder(nn.Module):
             num_heads: 注意力头数
             dff: 前馈层维度
             tgt_len: 输出序列最大长度
+            cnn_module_kernel: 卷积核大小
         """
         super(Encoder, self).__init__()
         self.tgt_len = tgt_len
@@ -163,10 +245,11 @@ class Encoder(nn.Module):
         # 循环定义layer
         self.layers = nn.ModuleList(
             [
-                EncoderLayer(enc_dim, num_heads, dff, dropout_posffn, dropout_attn)
+                EncoderLayer(enc_dim, num_heads, dff, dropout_posffn, dropout_attn, cnn_module_kernel)
                 for _ in range(num_layers)
             ]
         )
+        self.norm = nn.LayerNorm(enc_dim)
 
     def forward(self, X, mask=None):
         # add position embedding
@@ -179,6 +262,8 @@ class Encoder(nn.Module):
         # encoder layers
         for layer in self.layers:
             out = layer(out, mask)
+        
+        out = self.norm(out)
 
         return out
 
@@ -259,6 +344,7 @@ class Decoder(nn.Module):
                 range(num_layers)
             ]
         )
+        self.norm = nn.LayerNorm(dec_dim)
 
     def forward(self, labels, enc_out, dec_mask, dec_enc_mask):
         # embedding+位置编码
@@ -269,6 +355,8 @@ class Decoder(nn.Module):
         # decoder层
         for layer in self.layers:
             dec_out = layer(dec_out, enc_out, dec_mask, dec_enc_mask)
+        
+        dec_out = self.norm(dec_out)
 
         return dec_out
 
@@ -284,6 +372,7 @@ class Transformer(nn.Module):
         self.encoder = encoder
         self.decoder = decoder
         self.linear = nn.Linear(dec_out_dim, vocab)
+        self.ctc_linear = nn.Linear(dec_out_dim, vocab) # CTC 层
 
     @staticmethod
     # Encoder掩码
@@ -342,6 +431,9 @@ class Transformer(nn.Module):
 
         # 特征提取 & encoder
         enc_out, X_lens = self.get_encoder_output(X, X_lens)
+        
+        # CTC Logits
+        encoder_logits = self.ctc_linear(enc_out)
 
         # decoder
         max_label_len = labels.size(1)
@@ -350,7 +442,7 @@ class Transformer(nn.Module):
         dec_enc_mask = self.get_enc_dec_mask(b, max_feat_len, X_lens, max_label_len, device)
         logits = self.get_logits(enc_out, labels, dec_mask, dec_enc_mask)
 
-        return logits
+        return logits, encoder_logits, X_lens
 
 
 if __name__ == '__main__':
