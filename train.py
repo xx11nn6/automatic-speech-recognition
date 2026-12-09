@@ -1,581 +1,969 @@
-import torch
-import torch.nn as nn
-from torch.nn.functional import dropout
-from tqdm import tqdm
-import math
-import numpy as np
-import sentencepiece as spm
-from feature_extract import ResNetFeatureExtractor
-from models import Encoder, Decoder, Transformer
-from dataloader import Emilia, AishellDataset, DynamicBatchSampler, collate_fn
-from torch.utils.data import DataLoader
-from torch_optimizer import Lamb
-from pathlib import Path
-import os
-from torch.optim.adamw import AdamW
-import torchaudio
-import torch.nn.functional as F
+"""Modern cross-dataset Chinese ASR training script (v3 / v2 / legacy) optimized for RTX 3080."""
+
+from __future__ import annotations
+
 import argparse
 import json
+import math
+import os
+from collections import defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import torch
 import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from utils import cer, greedy_decode
+from tqdm import tqdm
 
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+from augment import WaveformAugmentor
+from dataloader import (
+    AishellDataset,
+    BucketDynamicBatchSampler,
+    Emilia,
+    UnifiedManifestDataset,
+    collate_fn,
+)
+from feature_extract import (
+    Conv2dSubsamplingFrontend,
+    FreqSEConv2dFrontend,
+    ResNetFeatureExtractor,
+)
+from models import Decoder, Encoder, Transformer, UNetBranchformerEncoder
+from text_norm import compute_micro_cer
+from tokenizer_utils import BaseTokenizer, load_tokenizer
 
-def setup_distributed():
-    # DDP初始化
-    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+
+def setup_distributed() -> Tuple[int, bool]:
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         rank = int(os.environ["RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
         gpu = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(gpu)
-        dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
+        dist.init_process_group(
+            backend="nccl", init_method="env://", world_size=world_size, rank=rank
+        )
         return gpu, True
-    return 0, False # 非DDP环境
+    return 0, False
 
-def cleanup_distributed():
-    dist.destroy_process_group()
 
-# 初始化模型
-def init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout):
-    """
-    初始化语音识别数据集
-    参数：
-        vocab_size: 词表长度
-        enc_dim: 输入编码器的维度
-        num_enc_layers: 编码器层数
-        num_dec_layers: 解码器层数
-        feature_extractor_type: 特征提取方法(linear/resnet)
-    """
-    fbank_dim = 80  # 梅尔频谱维度
-    num_heads = enc_dim // 64  # 多头注意力头数计算（每64维分配一个头）
-    max_seq_len = 30  # 最大输入长度（秒）
-    max_seq_len=max_seq_len*100 # 转换为fbank特征后长度
-    dff = enc_dim * 4 # FFN dimension usually 4x hidden dim
+def cleanup_distributed() -> None:
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
-    # 特征提取
-    feature_extractor = ResNetFeatureExtractor(in_dim=fbank_dim, out_dim=enc_dim, use_specaug=True)
 
-    # 编码器配置
-    encoder = Encoder(
-        dropout_emb=dropout,  # 嵌入层dropout
-        dropout_posffn=dropout,  # 前馈层dropout
-        dropout_attn=dropout,  # 注意力层dropout
-        num_layers=num_enc_layers,  # 编码层数
-        enc_dim=enc_dim,  # 编码维度
-        num_heads=num_heads,  # 注意力头数
-        dff=dff,  # 前馈层维度
-        tgt_len=max_seq_len  # 最大序列长度
-    )
+def build_model(cfg: dict) -> Transformer:
+    """Build v3 (FreqSE + U-Net Branchformer + BiDir), v2, or legacy ASR model."""
+    frontend_type = cfg.get("frontend_type", "conv2d")
+    encoder_type = cfg.get("encoder_type", "conformer")
+    in_dim = int(cfg.get("in_dim", 80))
+    enc_dim = int(cfg.get("enc_dim", 384))
+    num_enc_layers = int(cfg.get("num_enc_layers", 12))
+    num_dec_layers = int(cfg.get("num_dec_layers", 4))
+    r2l_dec_layers = int(cfg.get("r2l_dec_layers", 0))
+    num_heads = int(cfg.get("num_heads", max(1, enc_dim // 64)))
+    dff = int(cfg.get("dff", enc_dim * 4))
+    vocab_size = int(cfg["vocab_size"])
+    dropout = float(cfg.get("dropout", 0.15))
+    cnn_kernel = int(cfg.get("cnn_module_kernel", 15))
+    tgt_len = int(cfg.get("tgt_len", 3000))
 
-    # 解码器配置
+    if frontend_type == "freq_se_conv2d":
+        frontend: nn.Module = FreqSEConv2dFrontend(
+            in_dim=in_dim,
+            out_dim=enc_dim,
+            conv_channels=int(cfg.get("conv_channels", 256)),
+            sample_rate=16000,
+            use_specaug=bool(cfg.get("use_specaug", True)),
+            cmvn_mode=str(cfg.get("cmvn_mode", "utterance")),
+            dropout=dropout,
+            high_freq_drop_prob=float(cfg.get("high_freq_drop_prob", 0.2)),
+        )
+        cmvn_path = cfg.get("cmvn_path")
+        if cmvn_path:
+            frontend.fbank.load_cmvn(cmvn_path)
+    elif frontend_type == "conv2d":
+        frontend = Conv2dSubsamplingFrontend(
+            in_dim=in_dim,
+            out_dim=enc_dim,
+            conv_channels=int(cfg.get("conv_channels", 256)),
+            sample_rate=16000,
+            use_specaug=bool(cfg.get("use_specaug", True)),
+            cmvn_mode=str(cfg.get("cmvn_mode", "utterance")),
+            dropout=dropout,
+        )
+        cmvn_path = cfg.get("cmvn_path")
+        if cmvn_path:
+            frontend.fbank.load_cmvn(cmvn_path)
+    else:
+        frontend = ResNetFeatureExtractor(
+            in_dim=in_dim,
+            out_dim=enc_dim,
+            use_specaug=bool(cfg.get("use_specaug", True)),
+        )
+
+    if encoder_type == "unet_branchformer":
+        encoder: nn.Module = UNetBranchformerEncoder(
+            enc_dim=enc_dim,
+            num_heads=num_heads,
+            dff=dff,
+            vocab_size=vocab_size,
+            stage_layers=tuple(cfg.get("stage_layers", (3, 3, 4, 2, 2))),
+            cnn_module_kernel=cnn_kernel,
+            dropout_emb=dropout,
+            dropout_posffn=dropout,
+            dropout_attn=dropout,
+        )
+    else:
+        encoder = Encoder(
+            dropout_emb=dropout,
+            dropout_posffn=dropout,
+            dropout_attn=dropout,
+            num_layers=num_enc_layers,
+            enc_dim=enc_dim,
+            num_heads=num_heads,
+            dff=dff,
+            tgt_len=tgt_len,
+            cnn_module_kernel=cnn_kernel,
+            pos_enc_type=str(cfg.get("pos_enc_type", "rope")),
+            use_final_norm=bool(cfg.get("use_final_norm", True)),
+            conv_norm=str(cfg.get("conv_norm", "layer_norm")),
+            inter_ctc_layers=tuple(cfg.get("inter_ctc_layers", (3, 6))),
+        )
+
     decoder = Decoder(
         dropout_emb=dropout,
         dropout_posffn=dropout,
         dropout_attn=dropout,
-        num_layers=num_dec_layers,  # 解码层数
-        dec_dim=enc_dim,  # 解码维度与编码维度相同
+        num_layers=num_dec_layers,
+        dec_dim=enc_dim,
         num_heads=num_heads,
         dff=dff,
-        tgt_len=max_seq_len,
-        tgt_vocab_size=vocab_size  # 词汇表大小
+        tgt_len=tgt_len,
+        tgt_vocab_size=vocab_size,
+        scale_emb=bool(cfg.get("scale_emb", True)),
     )
 
-    # 组合成完整Transformer模型
-    model = Transformer(
-        feature_extractor,  # 声学特征处理
-        encoder,  # 声学特征编码
-        decoder,  # 文本生成解码
-        enc_dim,  # 维度一致性校验
-        vocab_size  # 输出词汇量
+    r2l_decoder = None
+    if r2l_dec_layers > 0:
+        r2l_decoder = Decoder(
+            dropout_emb=dropout,
+            dropout_posffn=dropout,
+            dropout_attn=dropout,
+            num_layers=r2l_dec_layers,
+            dec_dim=enc_dim,
+            num_heads=num_heads,
+            dff=dff,
+            tgt_len=tgt_len,
+            tgt_vocab_size=vocab_size,
+            scale_emb=bool(cfg.get("scale_emb", True)),
+        )
+
+    return Transformer(
+        frontend, encoder, decoder, enc_dim, vocab_size, r2l_decoder=r2l_decoder
     )
-    return model
 
-def save_checkpoint(model, optimizer, scheduler, epoch, loss, path):
-    # 如果是多卡并行模型，提取内部的 module 保存
-    if isinstance(model, torch.nn.DataParallel):
-        model_state = model.module.state_dict()
-    else:
-        model_state = model.state_dict()
 
-    torch.save({
-        'epoch': epoch,
-        'model_state_dict': model_state,
-        'optimizer_state_dict': optimizer.state_dict(),
-        'scheduler_state_dict': scheduler.state_dict(),
-        'loss': loss,
-    }, path)
+def init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout):
+    """Legacy model constructor kept for backward compatibility (benchmark_model.py)."""
+    cfg = {
+        "frontend_type": "resnet",
+        "encoder_type": "conformer",
+        "in_dim": 80,
+        "enc_dim": enc_dim,
+        "num_enc_layers": num_enc_layers,
+        "num_dec_layers": num_dec_layers,
+        "r2l_dec_layers": 0,
+        "num_heads": max(1, enc_dim // 64),
+        "dff": enc_dim * 4,
+        "vocab_size": vocab_size,
+        "dropout": dropout,
+        "cnn_module_kernel": 15,
+        "tgt_len": 3000,
+        "pos_enc_type": "sinusoid",
+        "use_final_norm": False,
+        "conv_norm": "batch_norm",
+        "inter_ctc_layers": (),
+        "scale_emb": False,
+        "use_specaug": True,
+    }
+    return build_model(cfg)
 
-def load_checkpoint(model, optimizer, scheduler, checkpoint_path):
-    """
-    从检查点恢复训练状态
-    """
+
+def save_checkpoint(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler,
+    epoch: int,
+    val_loss: float,
+    val_cer: float,
+    model_config: dict,
+    tokenizer_path: str,
+    path: str,
+) -> None:
+    raw_model = model.module if hasattr(model, "module") else model
+    torch.save(
+        {
+            "epoch": epoch,
+            "model_state_dict": raw_model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+            "loss": val_loss,
+            "val_cer": val_cer,
+            "model_config": model_config,
+            "tokenizer_path": tokenizer_path,
+        },
+        path,
+    )
+
+
+def _strip_module_prefix(sd: dict) -> dict:
+    return {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
+
+
+def load_checkpoint(
+    model: nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    scheduler,
+    checkpoint_path: str,
+    weights_only_init: bool = False,
+) -> Tuple[int, float, float]:
     if not os.path.exists(checkpoint_path):
         print(f"检查点文件不存在: {checkpoint_path}")
-        return 0, float('inf')
-    
-    print(f"从检查点恢复训练: {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
-    
-    model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    if 'scheduler_state_dict' in checkpoint and scheduler is not None:
-        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-    
-    start_epoch = checkpoint['epoch'] + 1
-    best_val_loss = checkpoint.get('loss', float('inf'))
-    
-    print(f"恢复训练状态: epoch={checkpoint['epoch']}, loss={checkpoint['loss']:.4f}")
-    return start_epoch, best_val_loss
+        return 1, float("inf"), float("inf")
+
+    print(f"加载检查点: {checkpoint_path} (weights_only_init={weights_only_init})")
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    sd = _strip_module_prefix(ckpt["model_state_dict"])
+    raw_model = model.module if hasattr(model, "module") else model
+    raw_model.load_state_dict(sd, strict=True)
+
+    if weights_only_init:
+        return 1, float("inf"), float("inf")
+
+    if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if scheduler is not None and ckpt.get("scheduler_state_dict") is not None:
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+
+    start_epoch = int(ckpt.get("epoch", 0)) + 1
+    best_val_loss = float(ckpt.get("loss", float("inf")))
+    best_val_cer = float(ckpt.get("val_cer", float("inf")))
+    return start_epoch, best_val_loss, best_val_cer
 
 
-if __name__ == "__main__":
-    # 解析命令行参数
-    parser = argparse.ArgumentParser(description='语音识别模型训练')
-    parser.add_argument('--resume', type=str, default='', help='检查点路径，用于恢复训练')
-    parser.add_argument('--data', type=str, default='emilia', help='Dataset name: emilia or aishell')
-    # 添加 local_rank 参数 (torchrun 会自动传递)
-    parser.add_argument('--local-rank', type=int, default=-1, help='Local rank for DDP')
-    args = parser.parse_args()
-    
-    # DDP 初始化
-    local_rank, use_ddp = setup_distributed()
-    
-    # 加载分词器
-    model_file = "./tokenizer/chinese.model"
-    chinese_sp = spm.SentencePieceProcessor(model_file=model_file)
+def _encode_batch_texts(
+    texts: List[str], tokenizer: BaseTokenizer, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    pad_id = tokenizer.pad_id
+    unk_id = tokenizer.unk_id
+    bos_id = tokenizer.bos_id
+    eos_id = tokenizer.eos_id
 
-    # 初始化模型
-    vocab_size = chinese_sp.vocab_size()
-    if local_rank == 0:
-        print("vocab_size from tokenizer:", chinese_sp.vocab_size())
-    
-    # 优化模型参数以加快训练
-    enc_dim = 384     # 原 512
-    num_enc_layers = 10 # 原 12
-    num_dec_layers = 4  # 原 6
-    dropout = 0.2
-    
-    if local_rank == 0:
-        print(f"Model Config: enc_dim={enc_dim}, dff={enc_dim*4}, batch_size={32 if not use_ddp else 16}")
-    
-    # 数据加载
+    l2r_seqs: List[List[int]] = []
+    r2l_seqs: List[List[int]] = []
+    ctc_seqs: List[List[int]] = []
+    ctc_lens: List[int] = []
+
+    for s in texts:
+        toks = [t if t >= 0 else unk_id for t in tokenizer.encode(s)]
+        if not toks:
+            toks = [unk_id]
+        l2r_seqs.append([bos_id] + toks + [eos_id])
+        r2l_seqs.append([bos_id] + list(reversed(toks)) + [eos_id])
+        ctc_seqs.append(toks)
+        ctc_lens.append(len(toks))
+
+    max_att = max(len(t) for t in l2r_seqs)
+    l2r_tensor = torch.full((len(l2r_seqs), max_att), pad_id, dtype=torch.long)
+    r2l_tensor = torch.full((len(r2l_seqs), max_att), pad_id, dtype=torch.long)
+    for idx, (lseq, rseq) in enumerate(zip(l2r_seqs, r2l_seqs)):
+        l2r_tensor[idx, : len(lseq)] = torch.tensor(lseq, dtype=torch.long)
+        r2l_tensor[idx, : len(rseq)] = torch.tensor(rseq, dtype=torch.long)
+
+    max_ctc = max(len(t) for t in ctc_seqs)
+    ctc_tensor = torch.full((len(ctc_seqs), max_ctc), pad_id, dtype=torch.long)
+    for idx, seq in enumerate(ctc_seqs):
+        ctc_tensor[idx, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+
+    return (
+        l2r_tensor.to(device, non_blocking=True),
+        r2l_tensor.to(device, non_blocking=True),
+        ctc_tensor.to(device, non_blocking=True),
+        torch.tensor(ctc_lens, dtype=torch.long, device=device),
+    )
+
+
+def _create_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_opt_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.01,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    total_opt_steps = max(1, int(total_opt_steps))
+    eff_warmup = min(int(warmup_steps), max(1, int(total_opt_steps * 0.1)))
+
+    def lr_lambda(step: int) -> float:
+        if step < eff_warmup:
+            return min_lr_ratio + (1.0 - min_lr_ratio) * float(step + 1) / float(eff_warmup)
+        if total_opt_steps <= eff_warmup:
+            return 1.0
+        progress = min(
+            1.0,
+            float(step - eff_warmup) / float(max(1, total_opt_steps - eff_warmup)),
+        )
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _build_datasets_and_loaders(args, local_rank: int, use_ddp: bool):
     sample_rate = 16000
-    batch_time = 100 
-    
-    if args.data == 'aishell':
+    max_frames = int(args.max_batch_sec * sample_rate)
+
+    augmentor = None
+    if args.augment:
+        augmentor = WaveformAugmentor(
+            noise_dir=args.noise_dir or None,
+            rir_dir=args.rir_dir or None,
+        )
+        if local_rank in (-1, 0):
+            print(
+                f"Augmentor enabled: {len(augmentor.sim_rir_files)} sim RIRs, "
+                f"{len(augmentor.real_rir_files)} real RIRs, "
+                f"{len(augmentor.noise_files)} noise files"
+            )
+
+    if args.train_manifest:
+        train_set = UnifiedManifestDataset(
+            args.train_manifest,
+            sample_rate=sample_rate,
+            normalize_rms=True,
+            waveform_transform=augmentor,
+        )
+        val_paths = args.val_manifest if args.val_manifest else args.train_manifest
+        val_set = UnifiedManifestDataset(
+            val_paths,
+            sample_rate=sample_rate,
+            normalize_rms=True,
+            waveform_transform=None,
+        )
+    elif args.data == "aishell":
         data_dir = Path("./data/data_aishell")
-        train_json = data_dir / "train.json"
-        val_json = data_dir / "dev.json"
-        test_json = data_dir / "test.json"
-        
-        if not train_json.exists():
-            if local_rank == 0:
-                print(f"Error: {train_json} not found. Run pre_processing.py --data=aishell first.")
-            exit(1)
-
-        if local_rank == 0:
-            print(f"Loading AISHELL dataset from {data_dir}")
-        train_set = AishellDataset(train_json, sample_rate=sample_rate)
-        val_set = AishellDataset(val_json, sample_rate=sample_rate)
-        test_set = AishellDataset(test_json, sample_rate=sample_rate)
+        train_set = AishellDataset(data_dir / "train.json", sample_rate=sample_rate)
+        val_set = AishellDataset(data_dir / "dev.json", sample_rate=sample_rate)
     else:
-        # Emilia
         data_dir = Path("./data/Emilia-YODAS/ZH")
-        if local_rank == 0:
-            print(f"Loading Emilia dataset from {data_dir}")
-            
-        train_ratio=0.8
-        val_ratio=0.1
-        test_ratio=0.1
-        seed=42
-
-        train_files, val_files, test_files = Emilia.split_dataset(data_dir, train_ratio=train_ratio, val_ratio=val_ratio, test_ratio=test_ratio, seed=seed)
-        
-        if len(train_files) == 0:
-            if local_rank == 0:
-                print(f"错误: 在目录 {data_dir} 下未找到任何训练数据！")
-            exit(1)
-            
+        train_files, val_files, _ = Emilia.split_dataset(data_dir, seed=42)
         train_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=train_files)
         val_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=val_files)
-        test_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=test_files)
-    
-    # Sampler配置
+
     if use_ddp:
         train_sampler = DistributedSampler(train_set, shuffle=True)
         val_sampler = DistributedSampler(val_set, shuffle=False)
-        test_sampler = DistributedSampler(test_set, shuffle=False)
-        # DDP下无法简单使用 DynamicBatchSampler，暂时使用普通 BatchSampler
-        # 为了避免 OOM，我们需要估算一个安全的 batch_size
-        # 假设平均时长 5秒，batch_time=100 -> batch_size ≈ 20
-        # enc_dim=512 increases memory usage significantly, reducing batch_size
-        batch_size = 16 # 增加batch_size (AMP enabled)
+        train_loader = DataLoader(
+            train_set,
+            batch_size=args.ddp_batch_size,
+            sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            persistent_workers=(args.num_workers > 0),
+        )
+        val_loader = DataLoader(
+            val_set,
+            batch_size=args.ddp_batch_size,
+            sampler=val_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            persistent_workers=(args.num_workers > 0),
+        )
     else:
-        train_sampler = None # DynamicBatchSampler handled later
-        val_sampler = None
-        test_sampler = None
+        train_sampler = BucketDynamicBatchSampler(
+            train_set,
+            max_frames=max_frames,
+            bucket_size=512,
+            shuffle=True,
+            temperature_alpha=args.temperature_alpha,
+        )
+        val_sampler = BucketDynamicBatchSampler(
+            val_set,
+            max_frames=max_frames,
+            bucket_size=512,
+            shuffle=False,
+            temperature_alpha=None,
+        )
+        train_loader = DataLoader(
+            train_set,
+            batch_sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            persistent_workers=(args.num_workers > 0),
+        )
+        val_loader = DataLoader(
+            val_set,
+            batch_sampler=val_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            persistent_workers=(args.num_workers > 0),
+        )
 
-    # DataLoader
-    # 增加 num_workers 和 pin_memory
-    num_workers = 8
-    if use_ddp:
-        train_loader = DataLoader(train_set, batch_size=batch_size, sampler=train_sampler, num_workers=num_workers, collate_fn=collate_fn, pin_memory=True)
-        val_loader = DataLoader(val_set, batch_size=batch_size, sampler=val_sampler, num_workers=num_workers, collate_fn=collate_fn, pin_memory=True)
-        test_loader = DataLoader(test_set, batch_size=batch_size, sampler=test_sampler, num_workers=num_workers, collate_fn=collate_fn, pin_memory=True)
+    if local_rank in (-1, 0):
+        print(
+            f"Train samples: {len(train_set)}, Train batches/epoch: {len(train_loader)} | "
+            f"Val samples: {len(val_set)}, Val batches: {len(val_loader)}"
+        )
+    return train_loader, val_loader, train_sampler
+
+
+def _compute_batch_loss(
+    model: nn.Module,
+    audio: torch.Tensor,
+    lengths: torch.Tensor,
+    l2r_tensor: torch.Tensor,
+    r2l_tensor: Optional[torch.Tensor],
+    ctc_targets: torch.Tensor,
+    ctc_target_lengths: torch.Tensor,
+    criterion: nn.CrossEntropyLoss,
+    ctc_criterion: nn.CTCLoss,
+    ctc_weight: float,
+    inter_ctc_weight: float,
+    r2l_weight: float,
+    use_inter_ctc: bool,
+    amp_dtype: Optional[torch.dtype],
+):
+    device_type = audio.device.type if audio.device.type in ("cuda", "cpu") else "cpu"
+    use_amp = amp_dtype is not None and device_type == "cuda"
+
+    with torch.amp.autocast(device_type, dtype=amp_dtype, enabled=use_amp):
+        out = model(
+            audio,
+            lengths,
+            l2r_tensor[:, :-1],
+            return_inter_ctc=use_inter_ctc,
+            r2l_labels=r2l_tensor[:, :-1] if r2l_tensor is not None else None,
+            return_dict=True,
+        )
+
+    att_logits = out["att_logits"]
+    r2l_logits = out["r2l_logits"]
+    encoder_logits = out["ctc_logits"]
+    enc_lens = out["enc_lens"]
+    inter_ctc_logits = out["inter_ctc_logits"]
+
+    loss_l2r = criterion(
+        att_logits.float().reshape(-1, att_logits.size(-1)),
+        l2r_tensor[:, 1:].reshape(-1),
+    )
+
+    if r2l_logits is not None and r2l_tensor is not None and r2l_weight > 0.0:
+        loss_r2l = criterion(
+            r2l_logits.float().reshape(-1, r2l_logits.size(-1)),
+            r2l_tensor[:, 1:].reshape(-1),
+        )
+        loss_att = (1.0 - r2l_weight) * loss_l2r + r2l_weight * loss_r2l
     else:
-        # 单卡模式保留 DynamicBatchSampler
-        train_loader = DataLoader(train_set, batch_sampler=DynamicBatchSampler(train_set, max_frames=batch_time * sample_rate * 1.5, shuffle=True), num_workers=num_workers, collate_fn=collate_fn, pin_memory=True) # 增加 max_frames
-        val_loader = DataLoader(val_set, batch_sampler=DynamicBatchSampler(val_set, max_frames=batch_time * sample_rate * 1.5, shuffle=False), num_workers=num_workers, collate_fn=collate_fn, pin_memory=True)
-        test_loader = DataLoader(test_set, batch_sampler=DynamicBatchSampler(test_set, max_frames=batch_time * sample_rate * 1.5, shuffle=False), num_workers=num_workers, collate_fn=collate_fn, pin_memory=True)
+        loss_r2l = None
+        loss_att = loss_l2r
 
-    device = torch.device(f"cuda:{local_rank}" if use_ddp else ("cuda" if torch.cuda.is_available() else "cpu"))
-    
-    # 启用 cudnn benchmark
+    log_probs = F.log_softmax(encoder_logits.float(), dim=-1).transpose(0, 1)
+    loss_ctc = ctc_criterion(log_probs, ctc_targets, enc_lens, ctc_target_lengths)
+
+    if inter_ctc_logits and inter_ctc_weight > 0.0:
+        inter_losses = [
+            ctc_criterion(
+                F.log_softmax(h.float(), dim=-1).transpose(0, 1),
+                ctc_targets,
+                enc_lens,
+                ctc_target_lengths,
+            )
+            for h in inter_ctc_logits
+        ]
+        loss_inter = sum(inter_losses) / len(inter_losses)
+        loss_ctc_total = (1.0 - inter_ctc_weight) * loss_ctc + inter_ctc_weight * loss_inter
+    else:
+        loss_inter = None
+        loss_ctc_total = loss_ctc
+
+    loss = (1.0 - ctc_weight) * loss_att + ctc_weight * loss_ctc_total
+    return loss, loss_l2r, loss_r2l, loss_ctc, loss_inter, encoder_logits, enc_lens
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Modern Cross-Dataset Chinese ASR Trainer")
+    parser.add_argument("--arch", type=str, default="v3", choices=["v3", "v2", "legacy"])
+    parser.add_argument("--train-manifest", nargs="+", default=None)
+    parser.add_argument("--val-manifest", nargs="+", default=None)
+    parser.add_argument("--data", type=str, default="aishell", choices=["aishell", "emilia"])
+    parser.add_argument("--tokenizer", type=str, default="./tokenizer/chinese.model")
+    parser.add_argument("--cmvn", type=str, default="")
+    parser.add_argument("--cmvn-mode", type=str, default="utterance", choices=["utterance", "global", "none"])
+    parser.add_argument("--save-dir", type=str, default="./ckpts")
+    parser.add_argument("--resume", type=str, default="")
+    parser.add_argument("--init-from", type=str, default="")
+
+    parser.add_argument("--enc-dim", type=int, default=384)
+    parser.add_argument("--num-enc-layers", type=int, default=12)
+    parser.add_argument("--stage-layers", nargs=5, type=int, default=[3, 3, 4, 2, 2])
+    parser.add_argument("--num-dec-layers", type=int, default=4)
+    parser.add_argument("--r2l-dec-layers", type=int, default=2)
+    parser.add_argument("--cnn-kernel", type=int, default=15)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--no-specaug", action="store_true")
+
+    parser.add_argument("--augment", action="store_true")
+    parser.add_argument("--noise-dir", nargs="+", default=None)
+    parser.add_argument("--rir-dir", nargs="+", default=None)
+    parser.add_argument("--temperature-alpha", type=float, default=0.7)
+
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--max-batch-sec", type=float, default=90.0)
+    parser.add_argument("--ddp-batch-size", type=int, default=16)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--warmup-steps", type=int, default=2000)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--ctc-weight", type=float, default=0.3)
+    parser.add_argument("--inter-ctc-weight", type=float, default=0.2)
+    parser.add_argument("--r2l-weight", type=float, default=0.3)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--max-train-batches", type=int, default=None)
+    parser.add_argument("--val-max-batches", type=int, default=None)
+    parser.add_argument("--keep-last-k", type=int, default=10)
+    parser.add_argument("--local-rank", type=int, default=-1)
+    args = parser.parse_args()
+
+    local_rank, use_ddp = setup_distributed()
+    is_main = local_rank in (-1, 0)
+
     if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
 
-    # 初始化模型
-    model = init_model(vocab_size, enc_dim, num_enc_layers, num_dec_layers, dropout)
-    model = model.to(device)
-    
-    # 针对 torch.compile 的优化设置
-    # 由于在您的环境中出现了递归错误，我们暂时彻底禁用编译优化，确保模型能稳定运行
-    if False and hasattr(torch, 'compile'):
-        try:
-            import torch._dynamo
-            torch._dynamo.config.suppress_errors = True
-            model = torch.compile(model)
-            print("Using torch.compile...")
-        except Exception as e:
-            print(f"torch.compile setup failed: {e}")
-    else:
-        print("Skipping torch.compile (Disabled for stability).")
-
-    # DDP 模型包装
-    if use_ddp:
-        model = DDP(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=False)
-    elif torch.cuda.device_count() > 1:
-        # 仍然兼容旧的 DataParallel，但建议用 DDP
-        print("警告: 检测到多卡但未使用 DDP 启动，回退到 DataParallel (可能不稳定)")
-        model = nn.DataParallel(model)
-
-    # 损失函数配置
-    # Attention Loss
-    criterion = nn.CrossEntropyLoss(
-        ignore_index=0,  # pad_id=0
-        label_smoothing=0.1  # 标签平滑
+    device = torch.device(
+        f"cuda:{local_rank}" if use_ddp else ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    # CTC Loss
-    ctc_criterion = nn.CTCLoss(blank=0, reduction='mean', zero_infinity=True)
-    ctc_weight = 0.5  # CTC loss weight
 
-    # 优化器配置
-    # 修改4: max_lr 降低到 0.001
-    max_lr = 0.001 
-    num_epochs = 50  # 增加训练轮数
-    num_warmup = 5000 # 稍微减少 warmup 步数
-    steps_per_epoch = len(train_loader)
-    pcb = num_warmup / (steps_per_epoch * num_epochs)
-    div_factor = 10 # 初始 lr = max_lr / 10 = 1e-4
-    
-    # 修改5: 使用 AdamW 替代 Lamb
+    if device.type == "cuda":
+        if torch.cuda.is_bf16_supported():
+            amp_dtype: Optional[torch.dtype] = torch.bfloat16
+            scaler = None
+        else:
+            amp_dtype = torch.float16
+            scaler = torch.amp.GradScaler("cuda")
+    else:
+        amp_dtype = None
+        scaler = None
+
+    tokenizer = load_tokenizer(args.tokenizer)
+    vocab_size = tokenizer.vocab_size
+
+    if args.arch == "v3":
+        model_config = {
+            "frontend_type": "freq_se_conv2d",
+            "encoder_type": "unet_branchformer",
+            "in_dim": 80,
+            "conv_channels": 256,
+            "enc_dim": args.enc_dim,
+            "stage_layers": list(args.stage_layers),
+            "num_enc_layers": sum(args.stage_layers),
+            "num_dec_layers": args.num_dec_layers,
+            "r2l_dec_layers": args.r2l_dec_layers,
+            "num_heads": max(1, args.enc_dim // 64),
+            "dff": args.enc_dim * 4,
+            "vocab_size": vocab_size,
+            "dropout": args.dropout,
+            "cnn_module_kernel": args.cnn_kernel,
+            "tgt_len": 3000,
+            "pos_enc_type": "rope",
+            "scale_emb": True,
+            "use_specaug": not args.no_specaug,
+            "high_freq_drop_prob": 0.2,
+            "cmvn_mode": args.cmvn_mode,
+            "cmvn_path": args.cmvn,
+        }
+        use_inter_ctc = True
+    elif args.arch == "v2":
+        inter_layers = tuple(l for l in (3, 6) if l < args.num_enc_layers)
+        model_config = {
+            "frontend_type": "conv2d",
+            "encoder_type": "conformer",
+            "in_dim": 80,
+            "conv_channels": 256,
+            "enc_dim": args.enc_dim,
+            "num_enc_layers": args.num_enc_layers,
+            "num_dec_layers": args.num_dec_layers,
+            "r2l_dec_layers": 0,
+            "num_heads": max(1, args.enc_dim // 64),
+            "dff": args.enc_dim * 4,
+            "vocab_size": vocab_size,
+            "dropout": args.dropout,
+            "cnn_module_kernel": args.cnn_kernel,
+            "tgt_len": 3000,
+            "pos_enc_type": "rope",
+            "use_final_norm": True,
+            "conv_norm": "layer_norm",
+            "inter_ctc_layers": list(inter_layers),
+            "scale_emb": True,
+            "use_specaug": not args.no_specaug,
+            "cmvn_mode": args.cmvn_mode,
+            "cmvn_path": args.cmvn,
+        }
+        use_inter_ctc = len(model_config["inter_ctc_layers"]) > 0
+    else:
+        model_config = {
+            "frontend_type": "resnet",
+            "encoder_type": "conformer",
+            "in_dim": 80,
+            "enc_dim": args.enc_dim,
+            "num_enc_layers": args.num_enc_layers,
+            "num_dec_layers": args.num_dec_layers,
+            "r2l_dec_layers": 0,
+            "num_heads": max(1, args.enc_dim // 64),
+            "dff": args.enc_dim * 4,
+            "vocab_size": vocab_size,
+            "dropout": args.dropout,
+            "cnn_module_kernel": args.cnn_kernel,
+            "tgt_len": 3000,
+            "pos_enc_type": "sinusoid",
+            "use_final_norm": False,
+            "conv_norm": "batch_norm",
+            "inter_ctc_layers": [],
+            "scale_emb": False,
+            "use_specaug": not args.no_specaug,
+        }
+        use_inter_ctc = False
+
+    model = build_model(model_config).to(device)
+    has_r2l = int(model_config.get("r2l_dec_layers", 0)) > 0
+
+    if is_main:
+        n_params = sum(p.numel() for p in model.parameters()) / 1e6
+        print(
+            f"Device: {device} | AMP: {amp_dtype} | Arch: {args.arch} | "
+            f"Params: {n_params:.2f}M | Vocab: {vocab_size}"
+        )
+
+    if use_ddp:
+        model = DDP(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            find_unused_parameters=False,
+        )
+
+    train_loader, val_loader, train_sampler = _build_datasets_and_loaders(
+        args, local_rank, use_ddp
+    )
+
+    criterion = nn.CrossEntropyLoss(
+        ignore_index=tokenizer.pad_id, label_smoothing=0.1
+    )
+    ctc_criterion = nn.CTCLoss(
+        blank=tokenizer.blank_id, reduction="mean", zero_infinity=True
+    )
+
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=max_lr,
-        betas=(0.9, 0.999),
-        weight_decay=0.01,
-        eps=1e-8
+        lr=args.lr,
+        betas=(0.9, 0.98),
+        weight_decay=args.weight_decay,
+        eps=1e-8,
     )
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+    grad_accum = max(1, int(args.grad_accum))
+    steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
+    scheduler = _create_warmup_cosine_scheduler(
         optimizer,
-        max_lr=max_lr,
-        steps_per_epoch=steps_per_epoch,
-        epochs=num_epochs,
-        pct_start=0.1, # 10% warmup
-        div_factor=div_factor,
-        final_div_factor=100,
-        anneal_strategy='linear'
+        total_opt_steps=steps_per_epoch * args.epochs,
+        warmup_steps=args.warmup_steps,
     )
 
-    # AMP Scaler
-    scaler = torch.amp.GradScaler('cuda')
-
-    # 检查是否需要从检查点恢复训练
     start_epoch = 1
-    best_val_loss = float('inf')  # 初始化best_val_loss
+    best_val_loss = float("inf")
+    best_val_cer = float("inf")
     if args.resume:
-        start_epoch, best_val_loss = load_checkpoint(model, optimizer, scheduler, args.resume)
-        print(f"从epoch {start_epoch}开始恢复训练")
+        start_epoch, best_val_loss, best_val_cer = load_checkpoint(
+            model, optimizer, scheduler, args.resume, weights_only_init=False
+        )
+    elif args.init_from:
+        load_checkpoint(
+            model, None, None, args.init_from, weights_only_init=True
+        )
 
-    # 创建保存目录
-    save_dir = "./ckpts"
-    os.makedirs(save_dir, exist_ok=True)
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
 
-    # 记录训练和验证loss
-    train_loss_history = []
-    val_loss_history = []
-    val_cer_history = []
-    lr_history = []
+    train_loss_history: List[float] = []
+    val_loss_history: List[float] = []
+    val_cer_history: List[float] = []
+    lr_history: List[float] = []
 
-    for epoch in range(start_epoch, num_epochs + 1):
-        if use_ddp:
+    history_file = save_dir / "loss_history.json"
+    if args.resume and history_file.exists():
+        old_hist = json.loads(history_file.read_text(encoding="utf-8"))
+        keep = max(0, start_epoch - 1)
+        train_loss_history = old_hist.get("train_loss", [])[:keep]
+        val_loss_history = old_hist.get("val_loss", [])[:keep]
+        val_cer_history = old_hist.get("val_cer", [])[:keep]
+        lr_history = old_hist.get("lr", [])[:keep]
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        if use_ddp and hasattr(train_sampler, "set_epoch"):
             train_sampler.set_epoch(epoch)
-        
+
         model.train()
-        train_loss = 0
-        train_ctc_loss = 0
-        train_att_loss = 0
-        
-        # 为每个epoch创建单独的进度条
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch} [Train]", unit="batch", bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]")
-        for i, batch in enumerate(pbar, start=1):
+        total_loss = 0.0
+        total_ctc = 0.0
+        total_att = 0.0
+        total_r2l = 0.0
+        total_inter = 0.0
+        num_batches = 0
+
+        optimizer.zero_grad(set_to_none=True)
+        total_steps = len(train_loader)
+        if args.max_train_batches is not None:
+            total_steps = min(total_steps, max(1, int(args.max_train_batches)))
+        pbar = tqdm(
+            train_loader,
+            total=total_steps,
+            desc=f"Epoch {epoch}/{args.epochs} [Train]",
+            disable=not is_main,
+        )
+
+        accum_count = 0
+        for step_idx, batch in enumerate(pbar, start=1):
             audio = batch["audio"].to(device, non_blocking=True)
             lengths = batch["lengths"].to(device, non_blocking=True)
-            pad_id = 0  # pad id固定为0
-            unk_id = 1  # unk id固定为1
-            bos_id = 2  # bos id固定为2
-            eos_id = 3  # eos id固定为3
-            
-            # 正确处理文本编码
-            text = [] # For Attention (with BOS/EOS)
-            ctc_text = [] # For CTC (pure labels)
-            ctc_target_lengths = []
+            l2r_tensor, r2l_tensor, ctc_targets, ctc_lens = _encode_batch_texts(
+                batch["text"], tokenizer, device
+            )
 
-            for s in batch["text"]:
-                tokens = chinese_sp.encode_as_ids(s)
-                tokens = [t if t >= 0 else unk_id for t in tokens]
-                
-                # Attention: [BOS, t1, t2, ..., EOS]
-                text.append([bos_id] + tokens + [eos_id])
-                
-                # CTC: [t1, t2, ...]
-                ctc_text.append(tokens)
-                ctc_target_lengths.append(len(tokens))
-            
-            # Prepare Attention Targets
-            max_len = max(len(t) for t in text)
-            text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
-            for j, t in enumerate(text):
-                text_tensor[j, :len(t)] = torch.tensor(t)
-            text_tensor = text_tensor.to(device, non_blocking=True)
+            loss, loss_l2r, loss_r2l, loss_ctc, loss_inter, _, _ = _compute_batch_loss(
+                model=model,
+                audio=audio,
+                lengths=lengths,
+                l2r_tensor=l2r_tensor,
+                r2l_tensor=r2l_tensor if has_r2l else None,
+                ctc_targets=ctc_targets,
+                ctc_target_lengths=ctc_lens,
+                criterion=criterion,
+                ctc_criterion=ctc_criterion,
+                ctc_weight=args.ctc_weight,
+                inter_ctc_weight=args.inter_ctc_weight,
+                r2l_weight=args.r2l_weight,
+                use_inter_ctc=use_inter_ctc,
+                amp_dtype=amp_dtype,
+            )
 
-            # Prepare CTC Targets (Concatenated or Padded)
-            # CTCLoss accepts targets as (Batch, MaxLen) with padding or (SumLen) 1D tensor
-            # Here we use (Batch, MaxLen) with padding
-            max_ctc_len = max(len(t) for t in ctc_text)
-            # Use a value like -1 or just 0 for padding in target tensor, 
-            # but since 0 is blank in our setup, we must rely strictly on target_lengths
-            ctc_targets = torch.full((len(ctc_text), max_ctc_len), pad_id, dtype=torch.long)
-            for j, t in enumerate(ctc_text):
-                ctc_targets[j, :len(t)] = torch.tensor(t)
-            ctc_targets = ctc_targets.to(device, non_blocking=True)
-            ctc_target_lengths = torch.tensor(ctc_target_lengths, dtype=torch.long, device=device)
+            scaled_loss = loss / float(grad_accum)
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
 
-            optimizer.zero_grad()
-            
-            # 使用官方推荐的新 AMP 格式
-            with torch.amp.autocast('cuda'):
-                # text_tensor[:, :-1] removes EOS, inputs are [BOS, t1, ...]
-                logits, encoder_logits, enc_lens = model(audio, lengths, text_tensor[:, :-1])
-                
-                # Attention Loss
-                # Target is text_tensor[:, 1:] which is [t1, ..., EOS, PAD]
-                loss_att = criterion(logits.reshape(-1, logits.size(-1)), text_tensor[:, 1:].reshape(-1))
-                
-                # CTC Loss
-                # encoder_logits: (B, T, V) -> (T, B, V) for CTCLoss
-                log_probs = F.log_softmax(encoder_logits, dim=-1).transpose(0, 1)
-                loss_ctc = ctc_criterion(log_probs, ctc_targets, enc_lens, ctc_target_lengths)
-                
-                # Hybrid Loss
-                loss = (1 - ctc_weight) * loss_att + ctc_weight * loss_ctc
-            
-            # Backward with Scaler
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            
-            # scaler.step() 会返回 optimizer.step() 的返回值（如果有）
-            # 或者我们可以通过检查 scaler 是否跳过了这一步来判断
-            old_scaler_scale = scaler.get_scale()
-            scaler.step(optimizer)
-            scaler.update()
-            
-            # 只有当缩放因子没有减小时（意味着没有发生梯度溢出且执行了优化器更新），才步进调度器
-            if scaler.get_scale() >= old_scaler_scale:
-                scheduler.step()
-            
-            train_loss += loss.item()
-            train_ctc_loss += loss_ctc.item()
-            train_att_loss += loss_att.item()
-            
-            # Debug: 每100步打印一次预测结果，检查模型是否在学习
-            if i % 100 == 0:
-                with torch.no_grad():
-                    # Check lengths
-                    tqdm.write(f"[Step {i}] Enc Len: {enc_lens[0].item()}, Target Len: {ctc_target_lengths[0].item()}")
-                    if enc_lens[0] < ctc_target_lengths[0]:
-                        tqdm.write(f"[Step {i}] WARNING: Encoder length < Target length!")
-                    
-                    # Check UNK rate
-                    unk_count = (ctc_targets[0] == unk_id).sum().item()
-                    if unk_count > 0:
-                         tqdm.write(f"[Step {i}] Sample 0 has {unk_count} UNK tokens.")
+            accum_count += 1
+            is_last_batch = step_idx >= total_steps
+            if accum_count == grad_accum or is_last_batch:
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                    old_scale = scaler.get_scale()
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() >= old_scale:
+                        scheduler.step()
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                    optimizer.step()
+                    scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                accum_count = 0
 
-                    # 简单取第一个样本的 encoder output 做 CTC greedy decode
-                    # log_probs: (T, B, V) -> Take batch 0 -> (T, V)
-                    pred_prob = log_probs[:, 0, :]
-                    pred_ids = pred_prob.argmax(dim=-1).unique_consecutive()
-                    # 过滤 pad/blank (0)
-                    pred_ids = [x.item() for x in pred_ids if x.item() != 0]
-                    pred_text = chinese_sp.decode_ids(pred_ids)
-                    ref_text = batch["text"][0]
-                    tqdm.write(f"\n[Step {i}] Ref: {ref_text}")
-                    tqdm.write(f"[Step {i}] Pred: {pred_text}")
+            total_loss += float(loss.item())
+            total_ctc += float(loss_ctc.item())
+            total_att += float(loss_l2r.item())
+            if loss_r2l is not None:
+                total_r2l += float(loss_r2l.item())
+            if loss_inter is not None:
+                total_inter += float(loss_inter.item())
+            num_batches += 1
 
-            pbar.set_postfix({
-                "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
-                "loss": f"{train_loss / i:.3f}",
-                "ctc": f"{train_ctc_loss / i:.3f}",
-                "att": f"{train_att_loss / i:.3f}"
-            })
-        train_loss /= len(train_loader)
-        train_loss_history.append(train_loss)
+            if is_main:
+                postfix = {
+                    "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
+                    "loss": f"{total_loss / num_batches:.3f}",
+                    "ctc": f"{total_ctc / num_batches:.3f}",
+                    "att": f"{total_att / num_batches:.3f}",
+                }
+                if has_r2l:
+                    postfix["r2l"] = f"{total_r2l / num_batches:.3f}"
+                if use_inter_ctc:
+                    postfix["ictc"] = f"{total_inter / num_batches:.3f}"
+                pbar.set_postfix(postfix)
 
-        # 验证
+            if args.max_train_batches is not None and step_idx >= total_steps:
+                break
+
+        avg_train_loss = total_loss / max(1, num_batches)
+        train_loss_history.append(avg_train_loss)
+
         model.eval()
-        val_loss = 0
-        val_cer = 0
+        val_loss = 0.0
         val_batches = 0
-        pbar_val = tqdm(val_loader, desc=f"Epoch {epoch} [Val]", unit="batch", bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]")
+        domain_refs: Dict[str, List[str]] = defaultdict(list)
+        domain_hyps: Dict[str, List[str]] = defaultdict(list)
+        all_refs: List[str] = []
+        all_hyps: List[str] = []
+
+        pbar_val = tqdm(
+            val_loader,
+            desc=f"Epoch {epoch}/{args.epochs} [Val]",
+            disable=not is_main,
+        )
         with torch.no_grad():
-            for i, batch in enumerate(pbar_val, start=1):
+            for b_idx, batch in enumerate(pbar_val, start=1):
+                if args.val_max_batches is not None and b_idx > args.val_max_batches:
+                    break
                 audio = batch["audio"].to(device, non_blocking=True)
                 lengths = batch["lengths"].to(device, non_blocking=True)
-                
-                text = []
-                ctc_text = []
-                ctc_target_lengths = []
-                ground_truths = batch["text"] # 保存原始文本用于WER计算
-                
-                for s in batch["text"]:
-                    tokens = chinese_sp.encode_as_ids(s)
-                    tokens = [t if t >= 0 else unk_id for t in tokens]
-                    text.append([bos_id] + tokens + [eos_id])
-                    ctc_text.append(tokens)
-                    ctc_target_lengths.append(len(tokens))
-                
-                max_len = max(len(t) for t in text)
-                text_tensor = torch.full((len(text), max_len), pad_id, dtype=torch.long)
-                for j, t in enumerate(text):
-                    text_tensor[j, :len(t)] = torch.tensor(t)
-                text_tensor = text_tensor.to(device, non_blocking=True)
+                l2r_tensor, r2l_tensor, ctc_targets, ctc_lens = _encode_batch_texts(
+                    batch["text"], tokenizer, device
+                )
 
-                max_ctc_len = max(len(t) for t in ctc_text)
-                ctc_targets = torch.full((len(ctc_text), max_ctc_len), pad_id, dtype=torch.long)
-                for j, t in enumerate(ctc_text):
-                    ctc_targets[j, :len(t)] = torch.tensor(t)
-                ctc_targets = ctc_targets.to(device, non_blocking=True)
-                ctc_target_lengths = torch.tensor(ctc_target_lengths, dtype=torch.long, device=device)
-
-                # AMP for inference validation
-                with torch.amp.autocast('cuda'):
-                    logits, encoder_logits, enc_lens = model(audio, lengths, text_tensor[:, :-1])
-                    
-                    loss_att = criterion(logits.reshape(-1, logits.size(-1)), text_tensor[:, 1:].reshape(-1))
-                    
-                    log_probs = F.log_softmax(encoder_logits, dim=-1).transpose(0, 1)
-                    loss_ctc = ctc_criterion(log_probs, ctc_targets, enc_lens, ctc_target_lengths)
-                    
-                    loss = (1 - ctc_weight) * loss_att + ctc_weight * loss_ctc
-                val_loss += loss.item()
-
-                # 计算CER (Sampling)
-                # 为了加快速度，每个Batch只计算前 4 个样本的 CER
-                # 如果需要全量计算，去掉切片即可
-                sample_size = min(4, audio.size(0))
-                decoded_ids = greedy_decode(model, audio[:sample_size], lengths[:sample_size], chinese_sp, max_len=60)
-                
-                batch_cer = 0
-                for idx in range(sample_size):
-                    ref = ground_truths[idx]
-                    hyp_ids = decoded_ids[idx].cpu().tolist()
-                    # 截断EOS
-                    if eos_id in hyp_ids:
-                        hyp_ids = hyp_ids[:hyp_ids.index(eos_id)]
-                    # 过滤特殊token
-                    hyp_ids = [x for x in hyp_ids if x not in [pad_id, bos_id, unk_id]]
-                    hyp = chinese_sp.decode_ids(hyp_ids)
-                    batch_cer += cer(ref, hyp)
-                
-                val_cer += (batch_cer / sample_size)
+                loss, _, _, _, _, encoder_logits, enc_lens = _compute_batch_loss(
+                    model=model,
+                    audio=audio,
+                    lengths=lengths,
+                    l2r_tensor=l2r_tensor,
+                    r2l_tensor=r2l_tensor if has_r2l else None,
+                    ctc_targets=ctc_targets,
+                    ctc_target_lengths=ctc_lens,
+                    criterion=criterion,
+                    ctc_criterion=ctc_criterion,
+                    ctc_weight=args.ctc_weight,
+                    inter_ctc_weight=0.0,
+                    r2l_weight=args.r2l_weight,
+                    use_inter_ctc=False,
+                    amp_dtype=amp_dtype,
+                )
+                val_loss += float(loss.item())
                 val_batches += 1
-                
-                # 计算Accuracy
-                val_acc = max(0.0, 1.0 - (val_cer / val_batches)) * 100
 
-                pbar_val.set_postfix({
-                    "loss": f"{val_loss / i:.3f}",
-                    "cer": f"{val_cer / val_batches:.3f}",
-                    "acc": f"{val_acc:.2f}%"
-                })
-            
-            # 防止除以零 (如果验证集为空)
-            if len(val_loader) > 0 and val_batches > 0:
-                val_loss /= len(val_loader)
-                val_cer /= val_batches
-            else:
-                val_loss = float('inf')
-                val_cer = 1.0 # 100% error if no data
+                ctc_preds = encoder_logits.argmax(dim=-1)
+                datasets = batch.get("dataset", ["default"] * audio.size(0))
+                for i in range(audio.size(0)):
+                    L = int(enc_lens[i].item())
+                    seq = torch.unique_consecutive(ctc_preds[i, :L]).tolist()
+                    seq = [t for t in seq if t != tokenizer.blank_id]
+                    hyp = tokenizer.decode(seq)
+                    ref = batch["text"][i]
+                    ds_name = str(datasets[i])
+                    all_refs.append(ref)
+                    all_hyps.append(hyp)
+                    domain_refs[ds_name].append(ref)
+                    domain_hyps[ds_name].append(hyp)
 
-            val_loss_history.append(val_loss)
-            val_cer_history.append(val_cer)
-        
-        # 记录学习率
-        lr_history.append(optimizer.param_groups[0]['lr'])
+        avg_val_loss = val_loss / max(1, val_batches)
+        overall_cer, _, _ = compute_micro_cer(all_refs, all_hyps)
+        val_loss_history.append(avg_val_loss)
+        val_cer_history.append(overall_cer)
+        lr_history.append(float(optimizer.param_groups[0]["lr"]))
 
-        if local_rank in [-1, 0]:
-            val_acc = max(0.0, 1.0 - val_cer) * 100
-            print(f"Epoch {epoch}: train_loss={train_loss:.4f}, val_loss={val_loss:.4f}, val_cer={val_cer:.4f}, val_acc={val_acc:.2f}%")
+        if is_main:
+            domain_str = " | ".join(
+                f"{ds}: {compute_micro_cer(domain_refs[ds], domain_hyps[ds])[0] * 100:.2f}%"
+                for ds in sorted(domain_refs.keys())
+            )
+            print(
+                f"Epoch {epoch}: train_loss={avg_train_loss:.4f}, val_loss={avg_val_loss:.4f}, "
+                f"val_micro_cer={overall_cer * 100:.2f}% [{domain_str}]"
+            )
 
-            # 保存最优模型
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                save_checkpoint(model, optimizer, scheduler, epoch, val_loss, os.path.join(save_dir, "best_model.pt"))
-                print("Best model saved.")
+            improved = (overall_cer < best_val_cer) or (
+                abs(overall_cer - best_val_cer) < 1e-6 and avg_val_loss < best_val_loss
+            )
+            if improved:
+                best_val_cer = overall_cer
+                best_val_loss = min(best_val_loss, avg_val_loss)
+                save_checkpoint(
+                    model,
+                    optimizer,
+                    scheduler,
+                    epoch,
+                    avg_val_loss,
+                    overall_cer,
+                    model_config,
+                    args.tokenizer,
+                    str(save_dir / "best_model.pt"),
+                )
+                print(f"Best model saved (val_cer={overall_cer * 100:.2f}%).")
 
-            # 定期保存
-            if epoch % 1 == 0:
-                save_checkpoint(model, optimizer, scheduler, epoch, val_loss, os.path.join(save_dir, f"checkpoint_epoch{epoch}.pt"))
+            save_checkpoint(
+                model,
+                optimizer,
+                scheduler,
+                epoch,
+                avg_val_loss,
+                overall_cer,
+                model_config,
+                args.tokenizer,
+                str(save_dir / f"checkpoint_epoch{epoch}.pt"),
+            )
 
-            # 实时保存loss历史
-            loss_history_data = {
-                "train_loss": train_loss_history,
-                "val_loss": val_loss_history,
-                "val_cer": val_cer_history,
-                "lr": lr_history
-            }
-            with open(os.path.join(save_dir, "loss_history.json"), "w") as f:
-                json.dump(loss_history_data, f)
+            if args.keep_last_k > 0:
+                old_epoch = epoch - args.keep_last_k
+                if old_epoch >= 1:
+                    old_ckpt = save_dir / f"checkpoint_epoch{old_epoch}.pt"
+                    if old_ckpt.exists():
+                        old_ckpt.unlink()
 
-        # 从检查点恢复训练
-        # python train.py --resume ./ckpts/checkpoint_epoch12.pt
-        # python train.py --resume ./ckpts/best_model.pt
+            history_file.write_text(
+                json.dumps(
+                    {
+                        "train_loss": train_loss_history,
+                        "val_loss": val_loss_history,
+                        "val_cer": val_cer_history,
+                        "lr": lr_history,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
-    # 可视化loss历史
-    if local_rank in [-1, 0]:
-        plt.figure(figsize=(10, 6))
-        plt.plot(train_loss_history, label="Train Loss")
-        plt.plot(val_loss_history, label="Val Loss")
-        plt.xlabel("Epoch")
-        plt.ylabel("Loss")
-        plt.title("Training and Validation Loss")
-        plt.legend()
-        plt.savefig(os.path.join(save_dir, "loss_history.png"))
-        plt.close()
-    
+    if is_main and train_loss_history:
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8))
+        ax1.plot(train_loss_history, label="Train Loss")
+        ax1.plot(val_loss_history, label="Val Loss")
+        ax1.set_xlabel("Epoch")
+        ax1.set_ylabel("Loss")
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+
+        ax2.plot([c * 100 for c in val_cer_history], label="Val Micro-CER (%)", color="m")
+        ax2.set_xlabel("Epoch")
+        ax2.set_ylabel("CER (%)")
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(str(save_dir / "loss_history.png"))
+        plt.close(fig)
+
     if use_ddp:
         cleanup_distributed()
+
+
+if __name__ == "__main__":
+    main()

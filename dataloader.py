@@ -1,15 +1,20 @@
-import os
-import time
-from pathlib import Path
-import torch
-from torch.utils.data import Dataset, DataLoader
-from torch.utils.data import BatchSampler
-from torch.nn.utils.rnn import pad_sequence
-from functools import lru_cache
+from array import array
 import json
-import torchaudio
+import os
 import random
+import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Union
+
+import torch
+import torchaudio
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import BatchSampler, DataLoader, Dataset
+
+from audio_io import load_audio
+
 
 class AishellDataset(Dataset):
     def __init__(self, json_file, sample_rate=16000):
@@ -26,54 +31,47 @@ class AishellDataset(Dataset):
         item = self.data[idx]
         audio_path = item["audio_filepath"]
         text = item["text"]
-        
-        # Load audio
+
         waveform, sr = torchaudio.load(audio_path)
+        if waveform.dim() == 2 and waveform.size(0) > 1:
+            waveform = waveform.mean(dim=0, keepdim=True)
         if sr != self.sample_rate:
             waveform = torchaudio.functional.resample(waveform, sr, self.sample_rate)
-            
+
         return {"audio": waveform, "text": text, "duration": item["duration"]}
 
     def get_length(self, idx):
-        # Convert seconds to frames
         return int(self.data[idx]["duration"] * self.sample_rate)
+
 
 class Emilia(Dataset):
     def __init__(self, data_dir, sample_rate=16000, files=None):
-        self.data_dir = data_dir
-        # self.tokenizer = tokenizer
+        self.data_dir = Path(data_dir)
         self.sample_rate = sample_rate
         if files is not None:
             self.files = files
         else:
-            # 扫描子目录
             self.files = []
             for subdir in self.data_dir.glob("ZH-B*"):
                 for mp3_path in subdir.glob("*.mp3"):
                     json_path = mp3_path.with_suffix(".json")
                     if json_path.exists():
                         self.files.append((mp3_path, json_path))
-        
-        # 预先缓存所有长度
+
         print(f"正在预读取 {len(self.files)} 个文件的长度信息...")
         self.lengths = [0] * len(self.files)
-        
-        # 定义辅助函数
+
         def _read_len(idx_file):
             idx, (_, json_path) = idx_file
             try:
                 with open(json_path, "r", encoding="utf-8") as f:
                     meta = json.load(f)
-                    # 估算帧数
                     return idx, int(meta["duration"] * self.sample_rate)
-            except:
+            except Exception:
                 return idx, 0
 
-        # 多线程并行读取
         with ThreadPoolExecutor(max_workers=8) as executor:
-            # 提交所有任务
-            results = executor.map(_read_len, enumerate(self.files))
-            for idx, length in results:
+            for idx, length in executor.map(_read_len, enumerate(self.files)):
                 self.lengths[idx] = length
         print("长度信息预读取完成！")
 
@@ -82,14 +80,12 @@ class Emilia(Dataset):
 
     def __getitem__(self, idx):
         mp3_path, json_path = self.files[idx]
-        # print(mp3_path)
-        # 加载音频
         waveform, sr = torchaudio.load(mp3_path)
-        # 重采样
+        if waveform.dim() == 2 and waveform.size(0) > 1:
+            waveform = waveform.mean(dim=0, keepdim=True)
         if sr != self.sample_rate:
             waveform = torchaudio.functional.resample(waveform, sr, self.sample_rate)
 
-        # 加载文本标注
         with open(json_path, "r", encoding="utf-8") as f:
             metadata = json.load(f)
             text = metadata["text"]
@@ -98,16 +94,11 @@ class Emilia(Dataset):
         return {"audio": waveform, "text": text, "duration": duration}
 
     def get_length(self, idx):
-        """
-        从缓存中获取音频长度
-        """
         return self.lengths[idx]
 
     @staticmethod
     def split_dataset(data_dir, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, seed=42):
-        """
-        可重复性划分训练集、验证集和测试集
-        """
+        """Legacy file-level split kept for compatibility; prefer prepare_data.py speaker splits."""
         data_dir = Path(data_dir)
         files = []
         for subdir in data_dir.glob("ZH-B*"):
@@ -116,59 +107,159 @@ class Emilia(Dataset):
                 if json_path.exists():
                     files.append((mp3_path, json_path))
         random.seed(seed)
-        files = sorted(files)  # 保证顺序一致
+        files = sorted(files)
         random.shuffle(files)
         n = len(files)
         n_train = int(n * train_ratio)
         n_val = int(n * val_ratio)
         train_files = files[:n_train]
-        val_files = files[n_train:n_train+n_val]
-        test_files = files[n_train+n_val:]
+        val_files = files[n_train : n_train + n_val]
+        test_files = files[n_train + n_val :]
         return train_files, val_files, test_files
 
 
+class UnifiedManifestDataset(Dataset):
+    """Cross-dataset manifest dataset supporting arbitrary audio formats via audio_io."""
+
+    def __init__(
+        self,
+        manifest_paths: Union[str, Path, Sequence[Union[str, Path]]],
+        sample_rate: int = 16000,
+        normalize_rms: bool = True,
+        waveform_transform=None,
+    ) -> None:
+        if isinstance(manifest_paths, (str, Path)):
+            paths = [Path(manifest_paths)]
+        else:
+            paths = [Path(p) for p in manifest_paths]
+
+        self.sample_rate = sample_rate
+        self.normalize_rms = normalize_rms
+        self.waveform_transform = waveform_transform
+
+        blob_buf = bytearray()
+        self._str_offsets = array("Q", [0])
+        self._durations = array("f")
+        self._audio_offsets = array("f")
+        self._lengths = array("I")
+        self._ds_names: List[str] = []
+        ds_to_id: Dict[str, int] = {}
+        self._ds_ids = array("H")
+
+        for mpath in paths:
+            with open(mpath, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    entry_bytes = f"{rec['audio']}\t{rec['text']}".encode("utf-8")
+                    blob_buf.extend(entry_bytes)
+                    self._str_offsets.append(len(blob_buf))
+
+                    dur = float(rec["duration"])
+                    self._durations.append(dur)
+                    raw_off = rec.get("offset")
+                    self._audio_offsets.append(
+                        float(raw_off) if raw_off is not None else -1.0
+                    )
+                    self._lengths.append(max(1, int(round(dur * self.sample_rate))))
+
+                    ds_name = str(rec.get("dataset", "unknown"))
+                    ds_id = ds_to_id.get(ds_name)
+                    if ds_id is None:
+                        ds_id = len(self._ds_names)
+                        ds_to_id[ds_name] = ds_id
+                        self._ds_names.append(ds_name)
+                    self._ds_ids.append(ds_id)
+
+        self._blob: bytes = bytes(blob_buf)
+
+    def __len__(self) -> int:
+        return len(self._durations)
+
+    def __getitem__(self, idx: int) -> dict:
+        raw = self._blob[self._str_offsets[idx] : self._str_offsets[idx + 1]].decode(
+            "utf-8"
+        )
+        audio_path, text = raw.split("\t", 1)
+        dur = float(self._durations[idx])
+        off = float(self._audio_offsets[idx])
+        ds = self._ds_names[self._ds_ids[idx]]
+
+        res = load_audio(
+            audio_path,
+            target_sr=self.sample_rate,
+            mono=True,
+            normalize_rms=self.normalize_rms,
+            min_duration_sec=0.3,
+            offset_sec=(off if off >= 0.0 else None),
+            duration_sec=(dur if off >= 0.0 else None),
+        )
+        waveform = res.waveform
+        if self.waveform_transform is not None:
+            waveform = self.waveform_transform(waveform, self.sample_rate)
+
+        return {
+            "audio": waveform,
+            "text": text,
+            "duration": dur,
+            "dataset": ds,
+        }
+
+    def get_length(self, idx: int) -> int:
+        return int(self._lengths[idx])
+
+    def get_dataset_indices(self) -> Dict[str, List[int]]:
+        ds_map: Dict[str, List[int]] = {name: [] for name in self._ds_names}
+        ds_names = self._ds_names
+        for idx, ds_id in enumerate(self._ds_ids):
+            ds_map[ds_names[ds_id]].append(idx)
+        return ds_map
+
+
 def collate_fn(batch):
-    """自定义collate函数处理变长音频"""
-    # 分离不同数据类型
-    audios = [item["audio"].squeeze(0) for item in batch]  # 去除通道维度
+    """Collate variable-length mono waveforms into padded [B, 1, T] batches."""
+    audios = []
+    for item in batch:
+        wav = item["audio"]
+        if wav.dim() == 2:
+            wav = wav.squeeze(0) if wav.size(0) == 1 else wav.mean(dim=0)
+        audios.append(wav)
+
     texts = [item["text"] for item in batch]
-    durations = [item["duration"] for item in batch]
+    durations = [float(item["duration"]) for item in batch]
+    datasets = [str(item.get("dataset", "unknown")) for item in batch]
 
-    # 获取实际音频长度
-    lengths = torch.tensor([audio.size(0) for audio in audios])
-
-    # 对音频进行padding
+    lengths = torch.tensor([audio.size(0) for audio in audios], dtype=torch.long)
     audios_padded = pad_sequence(audios, batch_first=True)
 
-    # 恢复通道维度
     return {
-        "audio": audios_padded.unsqueeze(1),  # [batch, 1, max_length]
+        "audio": audios_padded.unsqueeze(1),
         "lengths": lengths,
         "text": texts,
-        "duration": torch.tensor(durations),
+        "duration": torch.tensor(durations, dtype=torch.float32),
+        "dataset": datasets,
     }
 
 
-# 根据长度动态规划patch_size
 class DynamicBatchSampler(BatchSampler):
     def __init__(self, dataset, max_frames=160000, shuffle=True):
         self.dataset = dataset
-        self.max_frames = max_frames  # 最大总采样点数/批
+        self.max_frames = max_frames
         self.shuffle = shuffle
 
     def __iter__(self):
         indices = []
         current_frames = 0
         if self.shuffle:
-            order = torch.randperm(len(self.dataset))
+            order = torch.randperm(len(self.dataset)).tolist()
         else:
-            order = torch.arange(len(self.dataset))
+            order = list(range(len(self.dataset)))
+
         for idx in order:
-            # 优化：直接读取元数据获取长度，避免加载音频
-            # audio_length = self.dataset[idx]["audio"].size(1) 
             audio_length = self.dataset.get_length(idx)
-            
-            if current_frames + audio_length > self.max_frames:
+            if len(indices) > 0 and current_frames + audio_length > self.max_frames:
                 yield indices
                 indices = []
                 current_frames = 0
@@ -178,63 +269,146 @@ class DynamicBatchSampler(BatchSampler):
             yield indices
 
     def __len__(self):
-        # 用样本数和平均长度估算batch数
-        avg_len = 10 * self.dataset.sample_rate  # 假设平均10秒
+        avg_len = 10 * self.dataset.sample_rate
         total_frames = len(self.dataset) * avg_len
         return max(1, int(total_frames // self.max_frames))
 
 
-if __name__ == "__main__":
-    start = time.time()
-    data_dir = Path("./data/Emilia-YODAS/ZH")
-    batch_time = 64  # 一个batch多少秒
-    sample_rate = 16000
-    dataset = Emilia(data_dir=data_dir, sample_rate=sample_rate)
-    end = time.time()
-    print(f"duration:{end-start}")
-    print(len(dataset.files))
-    sample = dataset[0]
-    print(sample["text"])
-    print(sample["duration"])
-    print(sample["audio"].shape)
+class BucketDynamicBatchSampler(BatchSampler):
+    """Length-bucketed dynamic batch sampler with cross-dataset temperature sampling."""
 
-# 划分数据集
-    train_files, val_files, test_files = Emilia.split_dataset(data_dir, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, seed=42)
-    train_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=train_files)
-    val_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=val_files)
-    test_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=test_files)
-    train_loader = DataLoader(
-        train_set,
-        batch_sampler=DynamicBatchSampler(train_set, max_frames=batch_time * sample_rate, shuffle=True),
-        num_workers=4,
-        collate_fn=collate_fn,
-    )
-    val_loader = DataLoader(
-        val_set,
-        batch_sampler=DynamicBatchSampler(val_set, max_frames=batch_time * sample_rate, shuffle=False),
-        num_workers=2,
-        collate_fn=collate_fn,
-    )
-    test_loader = DataLoader(
-        test_set,
-        batch_sampler=DynamicBatchSampler(test_set, max_frames=batch_time * sample_rate, shuffle=False),
-        num_workers=2,
-        collate_fn=collate_fn,
-    )
+    def __init__(
+        self,
+        dataset,
+        max_frames: int = 160000,
+        bucket_size: int = 512,
+        shuffle: bool = True,
+        temperature_alpha: Optional[float] = 0.7,
+        dataset_weights: Optional[Dict[str, float]] = None,
+        seed: int = 42,
+        epoch: int = 0,
+    ) -> None:
+        self.dataset = dataset
+        self.max_frames = int(max_frames)
+        self.bucket_size = max(16, int(bucket_size))
+        self.shuffle = shuffle
+        self.temperature_alpha = temperature_alpha
+        self.dataset_weights = dataset_weights
+        self.seed = seed
+        self.epoch = epoch
+        self._ds_map: Optional[Dict[str, List[int]]] = None
+        self._batches: List[List[int]] = []
+        self._build_batches()
 
-    # 检查数据加载
-    for batch in train_loader:
-        print("[Train] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
-    for batch in val_loader:
-        print("[Val] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
-    for batch in test_loader:
-        print("[Test] 批次音频形状:", batch["audio"].shape)
-        print("音频实际长度:", batch["lengths"][:5])
-        print("前5个文本:", batch["text"][:5])
-        break
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self._build_batches()
+
+    def _sample_epoch_indices(self, rng: random.Random) -> List[int]:
+        n_total = len(self.dataset)
+        if n_total == 0:
+            return []
+
+        if self._ds_map is None:
+            self._ds_map = (
+                self.dataset.get_dataset_indices()
+                if hasattr(self.dataset, "get_dataset_indices")
+                else {"default": list(range(n_total))}
+            )
+        ds_map = self._ds_map
+
+        # Single dataset or natural uniform sampling
+        if len(ds_map) <= 1 or (
+            self.temperature_alpha is None and not self.dataset_weights
+        ):
+            order = list(range(n_total))
+            if self.shuffle:
+                rng.shuffle(order)
+            return order
+
+        raw_weights: Dict[str, float] = {}
+        for ds_name, idxs in ds_map.items():
+            if self.dataset_weights and ds_name in self.dataset_weights:
+                raw_weights[ds_name] = float(self.dataset_weights[ds_name])
+            else:
+                total_len = sum(self.dataset.get_length(i) for i in idxs)
+                alpha = 1.0 if self.temperature_alpha is None else float(self.temperature_alpha)
+                raw_weights[ds_name] = max(1.0, float(total_len)) ** alpha
+
+        weight_sum = sum(raw_weights.values())
+        probs = {k: v / weight_sum for k, v in raw_weights.items()}
+
+        sampled: List[int] = []
+        for ds_name, idxs in ds_map.items():
+            target_n = max(1, int(round(n_total * probs[ds_name])))
+            if target_n <= len(idxs):
+                pool = list(idxs)
+                if self.shuffle:
+                    rng.shuffle(pool)
+                sampled.extend(pool[:target_n])
+            else:
+                # Repeat full shuffled cycles plus remainder
+                full_cycles, rem = divmod(target_n, len(idxs))
+                for _ in range(full_cycles):
+                    pool = list(idxs)
+                    if self.shuffle:
+                        rng.shuffle(pool)
+                    sampled.extend(pool)
+                if rem > 0:
+                    pool = list(idxs)
+                    if self.shuffle:
+                        rng.shuffle(pool)
+                    sampled.extend(pool[:rem])
+
+        if self.shuffle:
+            rng.shuffle(sampled)
+        return sampled
+
+    def _build_batches(self) -> None:
+        rng = random.Random(self.seed + self.epoch * 9973)
+        order = self._sample_epoch_indices(rng)
+        if not order:
+            self._batches = []
+            return
+
+        batches: List[List[int]] = []
+        for start in range(0, len(order), self.bucket_size):
+            bucket = order[start : start + self.bucket_size]
+            if self.shuffle:
+                # Sort with slight random length jitter for batch diversity
+                bucket.sort(
+                    key=lambda idx: self.dataset.get_length(idx)
+                    * rng.uniform(0.92, 1.08)
+                )
+            else:
+                bucket.sort(key=lambda idx: self.dataset.get_length(idx))
+
+            cur_batch: List[int] = []
+            cur_max_len = 0
+            for idx in bucket:
+                L = self.dataset.get_length(idx)
+                new_max = max(cur_max_len, L)
+                projected_frames = new_max * (len(cur_batch) + 1)
+                if cur_batch and projected_frames > self.max_frames:
+                    batches.append(cur_batch)
+                    cur_batch = [idx]
+                    cur_max_len = L
+                else:
+                    cur_batch.append(idx)
+                    cur_max_len = new_max
+            if cur_batch:
+                batches.append(cur_batch)
+
+        if self.shuffle:
+            rng.shuffle(batches)
+        self._batches = batches
+
+    def __iter__(self):
+        for batch in self._batches:
+            yield batch
+        if self.shuffle:
+            self.epoch += 1
+            self._build_batches()
+
+    def __len__(self) -> int:
+        return len(self._batches)

@@ -1,120 +1,167 @@
-# End-to-End Chinese Automatic Speech Recognition (ASR)
+# 中文语音识别项目
 
-这是一个基于 **PyTorch** 实现的端到端中文语音识别系统。模型架构采用了目前业界主流的 **Conformer (Encoder)** + **Transformer (Decoder)** 结构，并结合了 **Hybrid CTC/Attention** 联合训练机制，旨在在消费级显卡上实现高效、准确的中文语音识别。
+## 项目说明
 
-## 📖 项目特性
+本项目是一个基于 PyTorch 的中文语音识别（ASR）训练和测试工程。代码主要用于从中文语音数据中训练端到端识别模型，并在测试集上输出识别结果和 CER 指标。
 
-*   **先进架构**: 采用 [Conformer](https://arxiv.org/abs/2005.08100) (Convolution-augmented Transformer) 作为编码器，能够同时捕获音频的局部特征和全局上下文。
-*   **混合损失函数**: 使用 **CTC Loss** + **Cross Entropy (Attention) Loss** 进行联合训练 ($Loss = \lambda L_{CTC} + (1-\lambda) L_{Att}$)，加速收敛并提高对齐稳定性。
-*   **鲁棒的特征提取**: 内置 **ResNet** 前端特征提取器，支持从原始波形直接输入，包含 **SpecAugment** (频域/时域掩码) 数据增强。
-*   **高效训练**:
-    *   支持 **DDP (Distributed Data Parallel)** 多卡分布式训练。
-    *   支持 **AMP (Automatic Mixed Precision)** 混合精度训练，节省显存并加速计算。
-    *   使用 **OneCycleLR** 学习率调度策略，实现超收敛。
-    *   **Dynamic Batching**: 根据音频长度动态组建 Batch，减少 Padding 浪费。
-*   **轻量级**: 模型参数量约 **50M**，在 RTX 3070 Ti 上推理 5秒音频仅需 ~0.4秒 (RTF < 0.1)。
+模型结构包括：
 
-## 🏗️ 模型结构
+- ResNet 声学特征前端
+- Conformer Encoder
+- Transformer Decoder
+- CTC Loss + Attention Loss 联合训练
 
-| 模块 | 配置 | 说明 |
-| :--- | :--- | :--- |
-| **Frontend** | ResNet | 接收 Fbank 特征，进行下采样和特征初步提取 |
-| **Encoder** | Conformer | 10 层, 维度 384, 包含卷积模块和自注意力模块 |
-| **Decoder** | Transformer | 4 层, 维度 384, 负责自回归文本生成 |
-| **Tokenizer** | SentencePiece | 词表大小 ~5000, 处理中文字符 |
-| **Loss** | Hybrid | CTC (0.5) + Attention (0.5) |
+当前代码支持 AISHELL-1 和 Emilia-YODAS 中文数据。
 
-## 🛠️ 环境依赖
+## 主要文件
 
-请确保安装以下 Python 库：
+| 文件 | 说明 |
+| --- | --- |
+| `train.py` | 模型训练入口，支持单卡和 DDP 多卡训练 |
+| `test.py` | 加载 checkpoint 后在测试集上推理并计算 CER |
+| `pre_processing.py` | AISHELL 数据预处理，生成 train/dev/test 的 json 索引 |
+| `dataloader.py` | 数据集读取、动态 batch、collate 逻辑 |
+| `models.py` | Encoder、Decoder、Transformer 主体结构 |
+| `feature_extract.py` | fbank 提取、ResNet 前端、SpecAugment |
+| `utils.py` | CER 计算和 greedy decode |
+| `benchmark_model.py` | 参数量和推理速度测试 |
+| `avg_checkpoints.py` | 多个 checkpoint 参数平均 |
+| `plot_loss.py` | 训练 loss、验证 loss、CER 曲线绘制 |
+| `prepare_aishell.sh` | AISHELL 压缩包解压和目录整理脚本 |
 
-```bash
-pip install torch torchaudio matplotlib numpy sentencepiece tqdm
-```
+## 环境准备
 
-*   Python >= 3.8
-*   PyTorch >= 2.0 (推荐)
+建议使用 Python 3.8 及以上版本。
 
-## 📂 数据准备
-
-项目支持 **AISHELL-1** 和 **Emilia-YODAS** 数据集。
-
-### 目录结构
-请确保数据目录结构如下：
-```
-data/
-├── data_aishell/
-│   ├── wav/
-│   └── transcript/
-└── Emilia-YODAS/
-    └── ZH/
-```
-
-### 数据预处理
-使用以下命令生成训练所需的 JSON 索引文件：
+安装依赖：
 
 ```bash
-# 处理 AISHELL 数据
+pip install torch torchaudio numpy tqdm sentencepiece matplotlib torch-optimizer
+```
+
+如果使用 GPU，请按本机 CUDA 版本安装对应的 PyTorch 和 torchaudio。
+
+## 目录要求
+
+项目默认读取以下文件和目录：
+
+```text
+automatic-speech-recognition/
+├── data/
+│   ├── data_aishell/
+│   │   ├── wav/
+│   │   │   ├── train/
+│   │   │   ├── dev/
+│   │   │   └── test/
+│   │   └── transcript/
+│   │       └── aishell_transcript_v0.8.txt
+│   └── Emilia-YODAS/
+│       └── ZH/
+│           └── ZH-B*/
+├── tokenizer/
+│   └── chinese.model
+└── ckpts/
+```
+
+说明：
+
+- `tokenizer/chinese.model` 是训练和测试都会加载的分词模型。
+- `ckpts/` 用于保存训练生成的模型文件和 loss 记录。
+- AISHELL 需要先生成 `train.json`、`dev.json`、`test.json`。
+- Emilia-YODAS 数据由代码直接从 `data/Emilia-YODAS/ZH/` 下读取音频和同名 json 标注。
+
+## 数据准备
+
+AISHELL 数据可以先解压并整理目录：
+
+```bash
+bash prepare_aishell.sh ./data/data_aishell.tar
+```
+
+生成 AISHELL 索引文件：
+
+```bash
 python pre_processing.py --data aishell
-
-# 处理 Emilia 数据
-python pre_processing.py --data emilia
 ```
 
-## 🚀 训练 (Training)
+生成后会在 `data/data_aishell/` 下得到：
 
-### 单卡训练
+```text
+train.json
+dev.json
+test.json
+```
+
+## 训练
+
+训练 AISHELL：
+
 ```bash
 python train.py --data aishell
 ```
 
-### 多卡分布式训练 (DDP)
+训练 Emilia-YODAS：
+
 ```bash
-# 例如使用 2 张显卡
+python train.py --data emilia
+```
+
+从 checkpoint 恢复训练：
+
+```bash
+python train.py --data aishell --resume ./ckpts/checkpoint_epoch10.pt
+```
+
+多卡训练示例：
+
+```bash
 torchrun --nproc_per_node=2 train.py --data aishell
 ```
 
-**主要参数说明 (`train.py`):**
-*   `max_lr`: 峰值学习率 (默认 0.001)
-*   `num_epochs`: 训练轮数 (默认 50)
-*   `batch_size`: 自动适配或手动指定
-*   `resume`: 恢复训练的检查点路径 (例如 `--resume ./ckpts/checkpoint_epoch10.pt`)
+训练过程中会在 `ckpts/` 下保存：
 
-训练过程中，模型检查点和日志将保存至 `./ckpts/` 目录。
+- `best_model.pt`
+- `checkpoint_epoch*.pt`
+- `loss_history.json`
 
-## ⚡ 推理与测试 (Inference)
+## 测试
 
-### 运行测试集评估
-计算测试集上的 CER (Character Error Rate) 和准确率：
+使用训练好的模型在测试集上推理：
 
 ```bash
 python test.py --checkpoint ./ckpts/best_model.pt --data aishell
 ```
 
-### 性能基准测试
-评估模型的参数量、推理延迟和实时率 (RTF)：
+或测试 Emilia-YODAS：
+
+```bash
+python test.py --checkpoint ./ckpts/best_model.pt --data emilia
+```
+
+脚本会逐条输出参考文本、识别文本和 CER，最后输出平均 CER 和准确率。
+
+## 其他工具
+
+测试模型参数量和推理速度：
 
 ```bash
 python benchmark_model.py
 ```
 
-### 训练可视化
-绘制训练过程中的 Loss 曲线和验证集准确率：
+绘制训练曲线：
 
 ```bash
 python plot_loss.py
 ```
-*(脚本会自动检测并使用系统中的中文字体进行绘制)*
 
-## 📊 性能指标 (参考)
+平均最近若干个 checkpoint：
 
-在标准测试环境 (RTX 3070 Ti Laptop) 下的基准数据：
+```bash
+python avg_checkpoints.py --dir ./ckpts --last 10 --out ./ckpts/avg_model.pt
+```
 
-*   **参数量**: 50.50 M
-*   **Encoder 延迟 (5s 音频)**: ~50ms
-*   **完整推理延迟 (5s 音频)**: ~400ms
-*   **实时率 (RTF)**: ~0.08 (1秒音频处理仅需 0.08秒)
+## 备注
 
-## 📝 许可证
-
-[MIT License](LICENSE)
+- 默认采样率为 16 kHz。
+- 训练脚本默认使用 `tokenizer/chinese.model`。
+- 如果数据路径不同，需要在对应脚本中修改 `data_dir`。

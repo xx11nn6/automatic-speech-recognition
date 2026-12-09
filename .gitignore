@@ -3,24 +3,47 @@
 .vscode/
 *.swp
 
-# Model Checkpoints (Very Large)
+# Model Checkpoints & Weights (Very Large)
 ckpts/
+ckpts*/
 *.pt
 *.pth
+*.ckpt
+*.safetensors
+*.bin
 
-# Data (Audio datasets are huge)
+# Data & Manifests (Audio datasets are huge)
 data/
 !data/.gitignore
+
+# Audio / Media / Archive Large Files
+test.mp3
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.opus
+*.aac
+*.mp4
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
 
 # Generated Logs and Visualizations
 loss_history.json
 *.png
 *.log
+runs/
+tensorboard/
 
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 .venv/
 venv/
 env/
