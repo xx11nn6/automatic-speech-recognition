@@ -366,6 +366,15 @@ def _build_datasets_and_loaders(args, local_rank: int, use_ddp: bool):
         train_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=train_files)
         val_set = Emilia(data_dir=data_dir, sample_rate=sample_rate, files=val_files)
 
+    loader_kwargs = {
+        "num_workers": args.num_workers,
+        "collate_fn": collate_fn,
+        "pin_memory": True,
+    }
+    if args.num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = 4
+
     if use_ddp:
         train_sampler = DistributedSampler(train_set, shuffle=True)
         val_sampler = DistributedSampler(val_set, shuffle=False)
@@ -373,19 +382,13 @@ def _build_datasets_and_loaders(args, local_rank: int, use_ddp: bool):
             train_set,
             batch_size=args.ddp_batch_size,
             sampler=train_sampler,
-            num_workers=args.num_workers,
-            collate_fn=collate_fn,
-            pin_memory=True,
-            persistent_workers=(args.num_workers > 0),
+            **loader_kwargs,
         )
         val_loader = DataLoader(
             val_set,
             batch_size=args.ddp_batch_size,
             sampler=val_sampler,
-            num_workers=args.num_workers,
-            collate_fn=collate_fn,
-            pin_memory=True,
-            persistent_workers=(args.num_workers > 0),
+            **loader_kwargs,
         )
     else:
         train_sampler = BucketDynamicBatchSampler(
@@ -405,18 +408,12 @@ def _build_datasets_and_loaders(args, local_rank: int, use_ddp: bool):
         train_loader = DataLoader(
             train_set,
             batch_sampler=train_sampler,
-            num_workers=args.num_workers,
-            collate_fn=collate_fn,
-            pin_memory=True,
-            persistent_workers=(args.num_workers > 0),
+            **loader_kwargs,
         )
         val_loader = DataLoader(
             val_set,
             batch_sampler=val_sampler,
-            num_workers=args.num_workers,
-            collate_fn=collate_fn,
-            pin_memory=True,
-            persistent_workers=(args.num_workers > 0),
+            **loader_kwargs,
         )
 
     if local_rank in (-1, 0):
@@ -531,8 +528,8 @@ def main() -> None:
     parser.add_argument("--max-batch-sec", type=float, default=90.0)
     parser.add_argument("--ddp-batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--warmup-steps", type=int, default=2000)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--warmup-steps", type=int, default=10000)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--ctc-weight", type=float, default=0.3)
     parser.add_argument("--inter-ctc-weight", type=float, default=0.2)
@@ -550,7 +547,8 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
+        # Variable-length ASR batches trigger slow cuDNN autotuning on every new length
+        torch.backends.cudnn.benchmark = False
 
     device = torch.device(
         f"cuda:{local_rank}" if use_ddp else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -724,11 +722,11 @@ def main() -> None:
             train_sampler.set_epoch(epoch)
 
         model.train()
-        total_loss = 0.0
-        total_ctc = 0.0
-        total_att = 0.0
-        total_r2l = 0.0
-        total_inter = 0.0
+        total_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        total_ctc_t = torch.zeros((), device=device, dtype=torch.float32)
+        total_att_t = torch.zeros((), device=device, dtype=torch.float32)
+        total_r2l_t = torch.zeros((), device=device, dtype=torch.float32)
+        total_inter_t = torch.zeros((), device=device, dtype=torch.float32)
         num_batches = 0
 
         optimizer.zero_grad(set_to_none=True)
@@ -767,6 +765,15 @@ def main() -> None:
                 amp_dtype=amp_dtype,
             )
 
+            if not torch.isfinite(loss):
+                if is_main:
+                    print(
+                        f"Warning: non-finite loss at epoch {epoch} step {step_idx}, skipping batch."
+                    )
+                optimizer.zero_grad(set_to_none=True)
+                accum_count = 0
+                continue
+
             scaled_loss = loss / float(grad_accum)
             if scaler is not None:
                 scaler.scale(scaled_loss).backward()
@@ -791,32 +798,32 @@ def main() -> None:
                 optimizer.zero_grad(set_to_none=True)
                 accum_count = 0
 
-            total_loss += float(loss.item())
-            total_ctc += float(loss_ctc.item())
-            total_att += float(loss_l2r.item())
+            total_loss_t += loss.detach().float()
+            total_ctc_t += loss_ctc.detach().float()
+            total_att_t += loss_l2r.detach().float()
             if loss_r2l is not None:
-                total_r2l += float(loss_r2l.item())
+                total_r2l_t += loss_r2l.detach().float()
             if loss_inter is not None:
-                total_inter += float(loss_inter.item())
+                total_inter_t += loss_inter.detach().float()
             num_batches += 1
 
-            if is_main:
+            if is_main and (step_idx % 10 == 0 or is_last_batch):
                 postfix = {
                     "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
-                    "loss": f"{total_loss / num_batches:.3f}",
-                    "ctc": f"{total_ctc / num_batches:.3f}",
-                    "att": f"{total_att / num_batches:.3f}",
+                    "loss": f"{float(total_loss_t.item()) / num_batches:.3f}",
+                    "ctc": f"{float(total_ctc_t.item()) / num_batches:.3f}",
+                    "att": f"{float(total_att_t.item()) / num_batches:.3f}",
                 }
                 if has_r2l:
-                    postfix["r2l"] = f"{total_r2l / num_batches:.3f}"
+                    postfix["r2l"] = f"{float(total_r2l_t.item()) / num_batches:.3f}"
                 if use_inter_ctc:
-                    postfix["ictc"] = f"{total_inter / num_batches:.3f}"
+                    postfix["ictc"] = f"{float(total_inter_t.item()) / num_batches:.3f}"
                 pbar.set_postfix(postfix)
 
             if args.max_train_batches is not None and step_idx >= total_steps:
                 break
 
-        avg_train_loss = total_loss / max(1, num_batches)
+        avg_train_loss = float(total_loss_t.item()) / max(1, num_batches)
         train_loss_history.append(avg_train_loss)
 
         model.eval()
@@ -891,12 +898,15 @@ def main() -> None:
                 f"val_micro_cer={overall_cer * 100:.2f}% [{domain_str}]"
             )
 
-            improved = (overall_cer < best_val_cer) or (
-                abs(overall_cer - best_val_cer) < 1e-6 and avg_val_loss < best_val_loss
-            )
+            if overall_cer < 0.95 or best_val_cer < 0.95:
+                improved = (overall_cer < best_val_cer) or (
+                    abs(overall_cer - best_val_cer) < 1e-6 and avg_val_loss < best_val_loss
+                )
+            else:
+                improved = avg_val_loss < best_val_loss
             if improved:
                 best_val_cer = overall_cer
-                best_val_loss = min(best_val_loss, avg_val_loss)
+                best_val_loss = avg_val_loss
                 save_checkpoint(
                     model,
                     optimizer,

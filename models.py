@@ -500,15 +500,15 @@ class EBranchformerBlock(nn.Module):
         padding = (cnn_module_kernel - 1) // 2
 
         # Macaron FFN 1
-        self.ffn1_norm = BiasNorm(dim)
+        self.ffn1_norm = nn.LayerNorm(dim)
         self.ffn1 = PoswiseFFN(dim, dff, p=dropout_posffn)
 
         # Global branch: RoPE MHSA
-        self.attn_norm = BiasNorm(dim)
+        self.attn_norm = nn.LayerNorm(dim)
         self.attn = MultiHeadAttention(hdim, hdim, dim, num_heads, dropout_attn)
 
         # Local branch: cgMLP + Masked Depthwise Conv
-        self.cg_norm = BiasNorm(dim)
+        self.cg_norm = nn.LayerNorm(dim)
         self.cg_in_proj = nn.Linear(dim, 2 * dim)
         self.cg_glu = nn.GLU(dim=-1)
         self.cg_dw_conv = nn.Conv1d(
@@ -518,7 +518,7 @@ class EBranchformerBlock(nn.Module):
             padding=padding,
             groups=dim,
         )
-        self.cg_conv_norm = BiasNorm(dim)
+        self.cg_conv_norm = nn.LayerNorm(dim)
         self.cg_act = nn.SiLU()
         self.cg_out_proj = nn.Linear(dim, dim)
         self.cg_drop = nn.Dropout(dropout_posffn)
@@ -534,10 +534,9 @@ class EBranchformerBlock(nn.Module):
         self.merge_proj = nn.Linear(2 * dim, dim)
         self.merge_drop = nn.Dropout(dropout_posffn)
 
-        # Macaron FFN 2 + final BiasNorm
-        self.ffn2_norm = BiasNorm(dim)
+        # Macaron FFN 2 (Pre-Norm residual highway)
+        self.ffn2_norm = nn.LayerNorm(dim)
         self.ffn2 = PoswiseFFN(dim, dff, p=dropout_posffn)
-        self.final_norm = BiasNorm(dim)
 
     def forward(
         self,
@@ -573,9 +572,8 @@ class EBranchformerBlock(nn.Module):
         if pad_mask is not None:
             x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
 
-        # FFN 2 + final norm
+        # FFN 2 (Pre-Norm residual highway)
         x = x + 0.5 * self.ffn2(self.ffn2_norm(x))
-        x = self.final_norm(x)
         if pad_mask is not None:
             x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         return x
@@ -587,7 +585,7 @@ class TemporalDownsample2x(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.conv = nn.Conv1d(dim, dim, kernel_size=3, stride=2, padding=1)
-        self.norm = BiasNorm(dim)
+        self.norm = nn.LayerNorm(dim)
 
     def forward(
         self, x: torch.Tensor, pad_mask: torch.Tensor, lens: torch.Tensor
@@ -608,7 +606,7 @@ class TemporalUpsample2x(nn.Module):
         super().__init__()
         self.proj = nn.Linear(dim, dim)
         self.gate = nn.Parameter(torch.zeros(()))
-        self.norm = BiasNorm(dim)
+        self.norm = nn.LayerNorm(dim)
 
     def forward(
         self, x_low: torch.Tensor, skip: torch.Tensor, skip_pad: torch.Tensor
@@ -616,7 +614,7 @@ class TemporalUpsample2x(nn.Module):
         target_t = skip.size(1)
         x_up = x_low.repeat_interleave(2, dim=1)[:, :target_t, :]
         x_up = self.proj(x_up)
-        out = self.norm(skip + torch.sigmoid(self.gate) * x_up)
+        out = skip + torch.sigmoid(self.gate) * self.norm(x_up)
         return out.masked_fill(skip_pad.unsqueeze(-1), 0.0)
 
 
@@ -669,9 +667,14 @@ class UNetBranchformerEncoder(nn.Module):
         self.stage5 = _make_stage(self.stage_layers[4])  # 25 Hz
 
         self.norm = nn.LayerNorm(enc_dim)
-        self.self_cond_proj = (
-            nn.Linear(vocab_size, enc_dim) if vocab_size > 0 else None
-        )
+        self.inter_norm1 = nn.LayerNorm(enc_dim)
+        self.inter_norm2 = nn.LayerNorm(enc_dim)
+        if vocab_size > 0:
+            self.self_cond_proj: Optional[nn.Linear] = nn.Linear(vocab_size, enc_dim)
+            nn.init.normal_(self.self_cond_proj.weight, std=0.01)
+            nn.init.zeros_(self.self_cond_proj.bias)
+        else:
+            self.self_cond_proj = None
 
     @staticmethod
     def _attn_mask_from_pad(pad_mask: torch.Tensor) -> torch.Tensor:
@@ -683,12 +686,13 @@ class UNetBranchformerEncoder(nn.Module):
         h: torch.Tensor,
         pad_mask: torch.Tensor,
         ctc_linear: Optional[nn.Module],
+        inter_norm: nn.Module,
         inter_logits: List[torch.Tensor],
         return_inter: bool,
     ) -> torch.Tensor:
         if ctc_linear is None or self.self_cond_proj is None:
             return h
-        logits = ctc_linear(self.norm(h))
+        logits = ctc_linear(inter_norm(h))
         if return_inter:
             inter_logits.append(logits)
         probs = F.softmax(logits.float(), dim=-1).to(h.dtype)
@@ -712,7 +716,9 @@ class UNetBranchformerEncoder(nn.Module):
 
         for blk in self.stage1:
             h1 = blk(h1, mask1, pad_mask=pad1, rope=self.rope)
-        h1 = self._apply_self_cond(h1, pad1, ctc_linear, inter_logits, return_inter)
+        h1 = self._apply_self_cond(
+            h1, pad1, ctc_linear, self.inter_norm1, inter_logits, return_inter
+        )
 
         h2, pad2, lens2 = self.down1(h1, pad1, lens1)
         mask2 = self._attn_mask_from_pad(pad2)
@@ -729,7 +735,9 @@ class UNetBranchformerEncoder(nn.Module):
             h4 = blk(h4, mask2, pad_mask=pad2, rope=self.rope)
 
         h5 = self.up1(h4, h1, pad1)
-        h5 = self._apply_self_cond(h5, pad1, ctc_linear, inter_logits, return_inter)
+        h5 = self._apply_self_cond(
+            h5, pad1, ctc_linear, self.inter_norm2, inter_logits, return_inter
+        )
         for blk in self.stage5:
             h5 = blk(h5, mask1, pad_mask=pad1, rope=self.rope)
 
